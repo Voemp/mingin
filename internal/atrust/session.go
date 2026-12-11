@@ -1,0 +1,310 @@
+package atrust
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/netip"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/mythologyli/zju-connect/client"
+	"github.com/mythologyli/zju-connect/client/atrust"
+	"github.com/mythologyli/zju-connect/client/atrust/auth"
+	"github.com/mythologyli/zju-connect/client/authchallenge"
+	"github.com/mythologyli/zju-connect/resolve"
+	"github.com/mythologyli/zju-connect/underlay"
+
+	"mingin/internal/routing"
+)
+
+type Settings struct {
+	ResumeOnly                                         bool
+	Gateway, Method, Username, Password, Domain, Phone string
+	Resume                                             []byte
+	Save                                               func([]byte) error
+}
+
+type Challenge struct {
+	Kind, Message, URL string
+	Image              []byte
+}
+
+type Answer struct {
+	Text          string
+	Points        [][2]int
+	Width, Height int
+}
+
+type resource struct {
+	routing.Resource
+	selector client.DomainResource
+}
+
+type Session struct {
+	client    *atrust.Client
+	underlay  *underlay.Dialer
+	resources []resource
+	hosts     map[string][]net.IP
+	resolver  *net.Resolver
+	health    sessionHealth
+}
+
+func Connect(ctx context.Context, settings Settings, ask func(context.Context, Challenge) (Answer, error)) (*Session, error) {
+	gateway, err := url.Parse(settings.Gateway)
+	if err != nil || !isHTTPS(gateway) || gateway.Hostname() == "" {
+		return nil, errors.New("网关地址无效")
+	}
+	port := 443
+	if value := gateway.Port(); value != "" {
+		port, err = strconv.Atoi(value)
+		if err != nil || port < 1 || port > 65535 {
+			return nil, errors.New("网关端口无效")
+		}
+	}
+	// SetupContext builds the gateway authority from a host and port.
+	if ip, err := netip.ParseAddr(gateway.Hostname()); err == nil && ip.Is6() {
+		return nil, errors.New("此版本请使用网关域名或 IPv4 地址")
+	}
+	switch settings.Method {
+	case "auth/psw", "auth/smsCheckCode", "auth/cas", "auth/httpsOauth2":
+	default:
+		return nil, errors.New("此接入点配置的认证方式不受支持")
+	}
+	var method auth.LoginMethod
+	if !settings.ResumeOnly {
+		method, err = auth.NewLoginMethod(auth.LoginMethodOptions{
+			AuthType: settings.Method, Username: settings.Username, Password: settings.Password,
+			Domain: settings.Domain, Phone: settings.Phone,
+		})
+		if err != nil {
+			return nil, errors.New("无法创建认证会话")
+		}
+	} else if len(settings.Resume) == 0 {
+		return nil, ErrSessionExpired
+	}
+	transport, err := underlay.New(underlay.Options{})
+	if err != nil {
+		return nil, errors.New("无法初始化网关网络连接")
+	}
+	c := atrust.NewClient(atrust.ClientOptions{UnderlayDialer: transport})
+	s := &Session{client: c, underlay: transport}
+	loginCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+	defer cancel()
+	data, err := c.SetupContext(loginCtx, atrust.SetupOptions{
+		ServerAddress: gateway.Hostname(), ServerPort: port, LoginMethod: method,
+		ClientData: settings.Resume, ChallengeHandler: challengeHandler(loginCtx, gateway, ask),
+		// The upstream refresh worker terminates the process when a session expires.
+	})
+	if err != nil {
+		_ = s.Close()
+		if loginCtx.Err() != nil {
+			return nil, loginCtx.Err()
+		}
+		if strings.Contains(err.Error(), "auth type/login domain combination not found") {
+			return nil, errors.New("网关未提供此认证方式和认证域的组合")
+		}
+		return nil, errors.New("aTrust 登录失败，请检查网关、账号及验证信息")
+	}
+	if !c.CanUseTCPTunnel() {
+		_ = s.Close()
+		return nil, errors.New("该网关未提供 TCP 隧道")
+	}
+	s.resources = readResources(c)
+	s.hosts, _ = c.DNSResource()
+	if servers, _ := c.DNSServers(); len(servers) > 0 {
+		s.resolver = &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			for _, server := range servers {
+				ip := net.ParseIP(server)
+				if ip == nil {
+					continue
+				}
+				conn, err := c.DialTCP(resolve.WithIgnoreTCPPrefL3(ctx), &net.TCPAddr{IP: ip, Port: 53})
+				if err == nil {
+					return conn, nil
+				}
+			}
+			return nil, errors.New("接入点的 DNS 服务器无法通过 TCP 隧道访问")
+		}}
+	}
+	s.health.gateway = gateway.Host
+	s.health.sid = c.SID
+	s.health.dial = transport.DialContext
+	s.health.save = settings.Save
+	if err := json.Unmarshal(data, &s.health.data); err != nil {
+		_ = s.Close()
+		return nil, errors.New("无法读取网关会话数据")
+	}
+	if settings.Save != nil {
+		if err := settings.Save(data); err != nil {
+			_ = s.Close()
+			return nil, errors.New("保存登录会话失败")
+		}
+	}
+	return s, nil
+}
+
+func isHTTPS(address *url.URL) bool {
+	return address != nil && address.Scheme == "https" && address.Host != "" && address.User == nil && address.Opaque == ""
+}
+
+func challengeHandler(ctx context.Context, gateway *url.URL, ask func(context.Context, Challenge) (Answer, error)) authchallenge.Handler {
+	prompt := func(challenge Challenge) (Answer, error) {
+		if ask == nil {
+			return Answer{}, errors.New("登录需要用户验证")
+		}
+		return ask(ctx, challenge)
+	}
+	return authchallenge.HandlerFuncs{
+		Code: func(c authchallenge.CodeChallenge) (authchallenge.CodeResponse, error) {
+			answer, err := prompt(Challenge{Kind: "code", Message: "输入网关要求的动态验证码。"})
+			return authchallenge.CodeResponse{Code: answer.Text}, err
+		},
+		TextCaptcha: func(c authchallenge.TextCaptchaChallenge) (authchallenge.TextCaptchaResponse, error) {
+			answer, err := prompt(Challenge{Kind: "text-captcha", Image: c.Image})
+			return authchallenge.TextCaptchaResponse{Code: answer.Text}, err
+		},
+		ClickCaptcha: func(c authchallenge.ClickCaptchaChallenge) (authchallenge.ClickCaptchaResponse, error) {
+			answer, err := prompt(Challenge{Kind: "click-captcha", Message: "按网关要求依次点击图片。", Image: c.Image})
+			points := make([]authchallenge.Point, 0, len(answer.Points))
+			for _, point := range answer.Points {
+				points = append(points, authchallenge.Point{X: point[0], Y: point[1]})
+			}
+			return authchallenge.ClickCaptchaResponse{Points: points, Width: answer.Width, Height: answer.Height}, err
+		},
+		ExternalLogin: func(c authchallenge.ExternalLoginChallenge) (authchallenge.ExternalLoginResponse, error) {
+			login, err := url.Parse(c.LoginURL)
+			if err != nil || !isHTTPS(login) {
+				return authchallenge.ExternalLoginResponse{}, errors.New("浏览器认证地址不是有效的 HTTPS 地址")
+			}
+			for {
+				answer, err := prompt(Challenge{Kind: "external", Message: "在浏览器完成认证后，粘贴网关的回调地址。", URL: login.String()})
+				if err != nil {
+					return authchallenge.ExternalLoginResponse{}, err
+				}
+				callback, err := url.Parse(answer.Text)
+				if err == nil && isHTTPS(callback) && sameGateway(callback, gateway) && callback.Fragment == "" {
+					switch c.Kind {
+					case authchallenge.ExternalLoginCAS:
+						if callback.Path == "/passport/v1/auth/cas" && callback.Query().Get("ticket") != "" {
+							return authchallenge.ExternalLoginResponse{CallbackURL: callback.String()}, nil
+						}
+					case authchallenge.ExternalLoginOAuth2:
+						if callback.Path == "/passport/v1/auth/httpsOauth2" && callback.Query().Get("code") != "" {
+							return authchallenge.ExternalLoginResponse{CallbackURL: callback.String()}, nil
+						}
+					default:
+						return authchallenge.ExternalLoginResponse{}, errors.New("网关的浏览器认证类型不受支持")
+					}
+				}
+			}
+		},
+	}
+}
+
+func sameGateway(a, b *url.URL) bool {
+	port := func(u *url.URL) string {
+		if p := u.Port(); p != "" {
+			return p
+		}
+		return "443"
+	}
+	return strings.EqualFold(a.Hostname(), b.Hostname()) && port(a) == port(b)
+}
+
+func readResources(c *atrust.Client) []resource {
+	var resources []resource
+	ipResources, _ := c.IPResources()
+	for _, r := range ipResources {
+		start, firstOK := netip.AddrFromSlice(r.IPMin)
+		end, lastOK := netip.AddrFromSlice(r.IPMax)
+		if !firstOK || !lastOK || !validRule(r.AppID, r.PortMin, r.PortMax) {
+			continue
+		}
+		resources = append(resources, resource{
+			Resource: routing.Resource{AppID: r.AppID, First: start.Unmap(), Last: end.Unmap(), FirstPort: uint16(r.PortMin), LastPort: uint16(r.PortMax), Protocol: r.Protocol},
+			selector: client.DomainResource{AppID: r.AppID, NodeGroupID: r.NodeGroupID, EnableTCPPrefL3: r.EnableTCPPrefL3},
+		})
+	}
+	domainResources, _ := c.DomainResources()
+	for domain, rules := range domainResources {
+		for _, r := range rules {
+			if !validRule(r.AppID, r.PortMin, r.PortMax) {
+				continue
+			}
+			resources = append(resources, resource{
+				Resource: routing.Resource{AppID: r.AppID, Domain: domain, FirstPort: uint16(r.PortMin), LastPort: uint16(r.PortMax), Protocol: r.Protocol},
+				selector: r,
+			})
+		}
+	}
+	return resources
+}
+
+func validRule(appID string, first, last int) bool {
+	return appID != "" && first >= 0 && last >= first && last <= 65535
+}
+
+func (s *Session) Resources() []routing.Resource {
+	resources := make([]routing.Resource, 0, len(s.resources))
+	for _, r := range s.resources {
+		resources = append(resources, r.Resource)
+	}
+	return resources
+}
+
+func (s *Session) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	target, err := routing.ParseTarget(network, address)
+	if err != nil {
+		return nil, err
+	}
+	if target.Network != "tcp" {
+		return nil, errors.New("当前隧道入口仅支持 TCP")
+	}
+	disabled, _ := ctx.Value(disabledAppsKey{}).(map[string]bool)
+	for _, r := range s.resources {
+		if !disabled[r.AppID] && r.Matches(target) {
+			return s.dial(ctx, target, r)
+		}
+	}
+	return nil, routing.ErrUnmatched
+}
+
+type disabledAppsKey struct{}
+
+func WithDisabledApps(ctx context.Context, disabled map[string]bool) context.Context {
+	return context.WithValue(ctx, disabledAppsKey{}, disabled)
+}
+
+func (s *Session) dial(ctx context.Context, target routing.Target, r resource) (net.Conn, error) {
+	ip := net.ParseIP(target.Host)
+	if r.Domain != "" {
+		ctx = context.WithValue(ctx, resolve.ContextKeyResolveHost, target.Host)
+		if addresses := s.hosts[target.Host]; len(addresses) != 0 {
+			ip = addresses[0]
+		} else if !r.selector.AddrPretend && s.resolver != nil {
+			addresses, _ := s.resolver.LookupIP(ctx, "ip", target.Host+".")
+			if len(addresses) != 0 {
+				ip = addresses[0]
+			}
+		}
+		if ip == nil && !r.selector.AddrPretend {
+			return nil, errors.New("接入点无法解析目标域名")
+		}
+	}
+	ctx = context.WithValue(ctx, resolve.ContextKeyDomainResource, r.selector)
+	conn, err := s.client.DialTCP(ctx, &net.TCPAddr{IP: ip, Port: int(target.Port)})
+	if err != nil {
+		return nil, fmt.Errorf("接入点无法连接目标 %s", target.Address())
+	}
+	return conn, nil
+}
+
+func (s *Session) Close() error {
+	s.client.Close()
+	return s.underlay.Close()
+}
