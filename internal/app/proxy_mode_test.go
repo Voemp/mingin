@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"strings"
 	"testing"
 	"time"
 
@@ -31,6 +32,30 @@ func (f *fakeSystemProxy) Disable(_ context.Context) error {
 	}
 	f.address = ""
 	return nil
+}
+
+func TestProxyModeIsExclusiveWithTun(t *testing.T) {
+	ctx := context.Background()
+	settings := &fakeSystemProxy{}
+	mode := app.NewProxyMode(settings, func(context.Context, string, string) (net.Conn, error) {
+		return nil, errors.New("test destination")
+	})
+	peer := &fakePeer{active: true}
+	mode.WithPeer(peer)
+	if err := mode.Set(ctx, true); err == nil || !strings.Contains(err.Error(), "TUN") {
+		t.Fatalf("TUN 开启时应拒绝启用系统代理，实际 %v", err)
+	}
+	if mode.Active() {
+		t.Fatal("拒绝后系统代理不应启用")
+	}
+	peer.active = false
+	t.Cleanup(func() { _ = mode.Close(ctx) })
+	if err := mode.Set(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	if !mode.Active() {
+		t.Fatal("TUN 关闭后系统代理应能启用")
+	}
 }
 
 func TestSystemProxyKeepsListenerUntilRestore(t *testing.T) {

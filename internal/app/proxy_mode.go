@@ -19,6 +19,7 @@ type ProxyMode struct {
 	mu       sync.Mutex
 	settings SystemProxy
 	dial     network.Dial
+	peer     Mode
 	listener *network.HTTPProxy
 	closed   bool
 }
@@ -26,6 +27,10 @@ type ProxyMode struct {
 func NewProxyMode(settings SystemProxy, dial network.Dial) *ProxyMode {
 	return &ProxyMode{settings: settings, dial: dial}
 }
+
+// WithPeer links the mutually exclusive TUN mode. Enabling the proxy while the
+// peer is active fails, so only one mode captures traffic at a time.
+func (m *ProxyMode) WithPeer(peer Mode) { m.peer = peer }
 
 func (m *ProxyMode) Set(ctx context.Context, enabled bool) error {
 	m.mu.Lock()
@@ -38,6 +43,9 @@ func (m *ProxyMode) Set(ctx context.Context, enabled bool) error {
 	}
 	if m.listener != nil {
 		return nil
+	}
+	if m.peer != nil && m.peer.Active() {
+		return errors.New("TUN 正在使用，请先关闭 TUN 再启用系统代理")
 	}
 	listener, err := network.ListenHTTPProxy(m.dial)
 	if err != nil {

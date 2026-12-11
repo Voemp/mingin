@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"net"
+	"net/netip"
 	"net/url"
 	"slices"
 	"strings"
@@ -132,6 +133,18 @@ func (s *Service) State() State {
 		state.Conflict = &copy
 	}
 	return state
+}
+
+// IPv4Routes returns a copy of the currently active IPv4 TCP route set.
+// Callers can use the immutable snapshot while starting a data-plane entry
+// point without holding the service lock.
+func (s *Service) IPv4Routes() []netip.Prefix {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.routes == nil {
+		return nil
+	}
+	return s.routes.IPv4Routes()
 }
 
 func (s *Service) profileIndex(id string) int {

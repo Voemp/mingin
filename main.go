@@ -14,6 +14,7 @@ import (
 	"mingin/internal/app"
 	"mingin/internal/network"
 	"mingin/internal/platform"
+	"mingin/internal/tun"
 	"mingin/internal/ui"
 )
 
@@ -59,6 +60,20 @@ func main() {
 			defer cancel()
 			if err := options.Proxy.Close(ctx); err != nil {
 				logger.Printf("还原系统代理失败：%v", err)
+			}
+		}()
+	}
+	if tun.Supported() {
+		options.TUN = app.NewTunMode(service.IPv4Routes, service.DialContext, nil)
+		if options.Proxy != nil {
+			options.Proxy.WithPeer(options.TUN)
+			options.TUN.WithPeer(options.Proxy)
+		}
+		defer func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			if err := options.TUN.Close(ctx); err != nil {
+				logger.Printf("关闭 TUN 失败：%v", err)
 			}
 		}()
 	}
