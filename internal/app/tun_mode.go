@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/netip"
 	"sync"
+	"time"
 
 	"mingin/internal/tun"
 )
@@ -30,6 +31,13 @@ type TunDevice interface {
 // startTUN; tests substitute a fake.
 type TunStarter func(ctx context.Context, routes []netip.Prefix, dial tun.Dial) (TunDevice, error)
 
+// RouteManager installs and removes system routes that direct resource
+// addresses to the TUN interface.
+type RouteManager interface {
+	Install(context.Context, string, []netip.Prefix) error
+	Remove(context.Context) error
+}
+
 func startTUN(ctx context.Context, routes []netip.Prefix, dial tun.Dial) (TunDevice, error) {
 	tunnel, err := tun.Start(ctx, routes, dial)
 	if err != nil {
@@ -38,21 +46,18 @@ func startTUN(ctx context.Context, routes []netip.Prefix, dial tun.Dial) (TunDev
 	return tunnel, nil
 }
 
-// TunMode owns the TUN data plane lifecycle. Starting captures the service's
-// currently enabled IPv4 TCP routes; every TUN connection is dialed through
-// the service, keeping app switches and ownership choices in effect. The mode
-// never installs system routes itself: the platform layer installs the CIDRs
-// on InterfaceName and restores them when the tunnel stops. Only the IPv4 TCP
-// destinations the tun data plane supports are covered.
+// TunMode owns the TUN device and the system routes that point to it.
 type TunMode struct {
-	mu     sync.Mutex
-	routes func() []netip.Prefix
-	start  TunStarter
-	dial   tun.Dial
-	peer   Mode
-	tunnel TunDevice
-	cancel context.CancelFunc
-	closed bool
+	mu           sync.Mutex
+	enableMu     *sync.Mutex
+	routes       func() []netip.Prefix
+	start        TunStarter
+	dial         tun.Dial
+	peer         Mode
+	systemRoutes RouteManager
+	tunnel       TunDevice
+	cancel       context.CancelFunc
+	closed       bool
 }
 
 // NewTunMode builds the TUN mode controller. routes reports the service's
@@ -65,23 +70,37 @@ func NewTunMode(routes func() []netip.Prefix, dial tun.Dial, start TunStarter) *
 	return &TunMode{routes: routes, dial: dial, start: start}
 }
 
-// WithPeer links the mutually exclusive system proxy mode. Enabling TUN while
-// the peer is active fails, so only one mode captures traffic at a time.
-func (m *TunMode) WithPeer(peer Mode) { m.peer = peer }
+// LinkModes serializes enable requests for the paired modes. Call it before
+// either mode is used.
+func LinkModes(proxy *ProxyMode, tunnel *TunMode) {
+	gate := new(sync.Mutex)
+	proxy.enableMu, tunnel.enableMu = gate, gate
+	proxy.peer, tunnel.peer = tunnel, proxy
+}
+
+// WithRoutes configures the system route manager used with the TUN data plane.
+func (m *TunMode) WithRoutes(routes RouteManager) { m.systemRoutes = routes }
 
 // Set starts or stops the data plane. The tunnel outlives this call: only
 // stopping or Close cancels it. Starting again while active is a no-op.
 func (m *TunMode) Set(ctx context.Context, enabled bool) error {
+	if enabled && m.enableMu != nil {
+		m.enableMu.Lock()
+		defer m.enableMu.Unlock()
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if !enabled {
-		return m.stop()
+		return m.stop(ctx)
 	}
 	if m.closed {
 		return errors.New("客户端正在退出")
 	}
 	if m.tunnel != nil {
 		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if m.peer != nil && m.peer.Active() {
 		return errors.New("系统代理正在使用，请先关闭系统代理再启用 TUN")
@@ -95,6 +114,20 @@ func (m *TunMode) Set(ctx context.Context, enabled bool) error {
 	if err != nil {
 		cancel()
 		return fmt.Errorf("启用 TUN 失败：%w", err)
+	}
+	if m.systemRoutes != nil {
+		if err := m.systemRoutes.Install(ctx, device.InterfaceName(), routes); err != nil {
+			rollback, stop := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			defer stop()
+			cleanupErr := m.systemRoutes.Remove(rollback)
+			// The device can still forward traffic while cleanup is pending.
+			if cleanupErr != nil {
+				m.tunnel, m.cancel = device, cancel
+				return errors.Join(fmt.Errorf("启用 TUN 系统路由失败：%w", err), fmt.Errorf("仍有路由待清理，请关闭 TUN 重试：%w", cleanupErr))
+			}
+			cancel()
+			return errors.Join(fmt.Errorf("启用 TUN 系统路由失败：%w", err), device.Close())
+		}
 	}
 	m.tunnel, m.cancel = device, cancel
 	return nil
@@ -123,12 +156,17 @@ func (m *TunMode) Close(ctx context.Context) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.closed = true
-	return m.stop()
+	return m.stop(ctx)
 }
 
-func (m *TunMode) stop() error {
+func (m *TunMode) stop(ctx context.Context) error {
 	if m.tunnel == nil {
 		return nil
+	}
+	if m.systemRoutes != nil {
+		if err := m.systemRoutes.Remove(ctx); err != nil {
+			return fmt.Errorf("移除 TUN 系统路由失败，TUN 仍保持运行：%w", err)
+		}
 	}
 	device, cancel := m.tunnel, m.cancel
 	m.tunnel, m.cancel = nil, nil

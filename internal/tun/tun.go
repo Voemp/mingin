@@ -32,6 +32,9 @@ const (
 // interfacePrefix reserves addresses for the virtual interface itself.
 var interfacePrefix = netip.MustParsePrefix("198.18.0.1/30")
 
+// InterfaceAddress identifies the virtual interface to the gateway dialer.
+func InterfaceAddress() netip.Addr { return interfacePrefix.Addr() }
+
 // Tunnel is a running TUN data plane.
 type Tunnel struct {
 	name   string
@@ -49,7 +52,7 @@ type Tunnel struct {
 //
 // Start requires permission to create a virtual interface. The caller installs
 // resource routes on InterfaceName and keeps gateway traffic on the physical
-// interface. On Windows, the driver also initializes DNS for its interface.
+// interface.
 func Start(ctx context.Context, routes []netip.Prefix, dial Dial) (*Tunnel, error) {
 	if !Supported() {
 		return nil, errors.New("当前系统或构建不支持 TUN 数据面")
@@ -73,6 +76,9 @@ func Start(ctx context.Context, routes []netip.Prefix, dial Dial) (*Tunnel, erro
 	})
 	if err != nil {
 		return nil, fmt.Errorf("tun: create interface %s: %w", name, err)
+	}
+	if err := clearInterfaceDNS(ctx, name); err != nil {
+		return nil, errors.Join(err, rawTun.Close())
 	}
 	return newTunnel(ctx, packetDevice{Tun: rawTun}, name, interfacePrefix, routes, dial)
 }

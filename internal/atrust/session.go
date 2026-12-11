@@ -20,6 +20,7 @@ import (
 	"github.com/mythologyli/zju-connect/underlay"
 
 	"mingin/internal/routing"
+	"mingin/internal/tun"
 )
 
 type Settings struct {
@@ -87,9 +88,12 @@ func Connect(ctx context.Context, settings Settings, ask func(context.Context, C
 	} else if len(settings.Resume) == 0 {
 		return nil, ErrSessionExpired
 	}
-	transport, err := underlay.New(underlay.Options{})
+	transport, err := underlay.New(underlay.Options{AutoDetect: tun.Supported()})
 	if err != nil {
 		return nil, errors.New("无法初始化网关网络连接")
+	}
+	if tun.Supported() {
+		transport.ExcludeIP(tun.InterfaceAddress().AsSlice())
 	}
 	c := atrust.NewClient(atrust.ClientOptions{UnderlayDialer: transport})
 	s := &Session{client: c, underlay: transport}

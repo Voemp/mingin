@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"net"
+	"net/netip"
 	"strings"
 	"testing"
 	"time"
 
 	"mingin/internal/app"
+	"mingin/internal/tun"
 )
 
 type fakeSystemProxy struct {
@@ -40,16 +42,25 @@ func TestProxyModeIsExclusiveWithTun(t *testing.T) {
 	mode := app.NewProxyMode(settings, func(context.Context, string, string) (net.Conn, error) {
 		return nil, errors.New("test destination")
 	})
-	peer := &fakePeer{active: true}
-	mode.WithPeer(peer)
+	peer := app.NewTunMode(func() []netip.Prefix {
+		return []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")}
+	}, nil, func(context.Context, []netip.Prefix, tun.Dial) (app.TunDevice, error) {
+		return &fakeTunnel{}, nil
+	})
+	app.LinkModes(mode, peer)
+	t.Cleanup(func() { _ = peer.Close(ctx); _ = mode.Close(ctx) })
+	if err := peer.Set(ctx, true); err != nil {
+		t.Fatal(err)
+	}
 	if err := mode.Set(ctx, true); err == nil || !strings.Contains(err.Error(), "TUN") {
 		t.Fatalf("TUN 开启时应拒绝启用系统代理，实际 %v", err)
 	}
 	if mode.Active() {
 		t.Fatal("拒绝后系统代理不应启用")
 	}
-	peer.active = false
-	t.Cleanup(func() { _ = mode.Close(ctx) })
+	if err := peer.Set(ctx, false); err != nil {
+		t.Fatal(err)
+	}
 	if err := mode.Set(ctx, true); err != nil {
 		t.Fatal(err)
 	}

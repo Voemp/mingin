@@ -7,9 +7,9 @@ Mingin 是一个使用 MyGo 原生 Go 界面的桌面 aTrust 客户端，面向 
 - 在同一窗口连接多个接入点，分别管理登录、会话和应用开关。
 - 通过 `socks5://127.0.0.1:1080` 接入。mihomo 可以将内网目标交给这个入口。目标匹配多个接入点时，在窗口里指定归属。
 - 在 Windows 和 macOS 上使用系统代理。普通 HTTP 和 HTTPS CONNECT 请求共用同一套分流规则。
-- 提供 TUN 数据面开关，可创建 IPv4 接口并转发 IPv4 TCP 流量。系统路由仍需手动配置，连接状态或应用开关变化后需要重新启用 TUN 更新接管网段，UDP、IPv6 和 DNS 接管尚未实现。
+- Windows 和 macOS 的 TUN 开关会为已连接接入点的启用应用安装 IPv4 路由，并按目标地址和端口转发 TCP。使用 TUN 需要管理员权限。连接状态或应用开关变化后，重新启用 TUN 可更新接管网段。
 
-系统代理与 TUN 互斥。系统代理恢复和 TUN 实机权限、路由行为、真实网关兼容性仍待 Windows 和 macOS 验收。 [开发文档](DEVELOPMENT.md)
+系统代理与 TUN 互斥。关闭 TUN 时会清理 Mingin 新增的路由，启动时会重试上次退出遗留的清理任务。内网 DNS、UDP 和 IPv6 转发待实现。Windows 和 macOS 的 TUN 权限、路由清理和真实网关仍待实机验收。 [开发文档](DEVELOPMENT.md)
 
 ## 从源码运行
 

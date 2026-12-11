@@ -17,6 +17,7 @@ type SystemProxy interface {
 // ProxyMode owns the local HTTP listener and the system settings pointing to it.
 type ProxyMode struct {
 	mu       sync.Mutex
+	enableMu *sync.Mutex
 	settings SystemProxy
 	dial     network.Dial
 	peer     Mode
@@ -28,11 +29,11 @@ func NewProxyMode(settings SystemProxy, dial network.Dial) *ProxyMode {
 	return &ProxyMode{settings: settings, dial: dial}
 }
 
-// WithPeer links the mutually exclusive TUN mode. Enabling the proxy while the
-// peer is active fails, so only one mode captures traffic at a time.
-func (m *ProxyMode) WithPeer(peer Mode) { m.peer = peer }
-
 func (m *ProxyMode) Set(ctx context.Context, enabled bool) error {
+	if enabled && m.enableMu != nil {
+		m.enableMu.Lock()
+		defer m.enableMu.Unlock()
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.closed {

@@ -32,12 +32,6 @@ type fakeTunnel struct {
 func (f *fakeTunnel) InterfaceName() string { return f.name }
 func (f *fakeTunnel) Close() error          { f.closed = true; return f.closeErr }
 
-type fakePeer struct{ active bool }
-
-func (f *fakePeer) Active() bool                    { return f.active }
-func (f *fakePeer) Set(context.Context, bool) error { return nil }
-func (f *fakePeer) Close(context.Context) error     { return nil }
-
 func TestTunModeUsesServiceRoutesAndDialer(t *testing.T) {
 	db := netip.MustParseAddr("192.0.2.5")
 	off := netip.MustParseAddr("192.0.2.8")
@@ -125,22 +119,28 @@ func TestTunModeNeedsEnabledRoutes(t *testing.T) {
 
 func TestTunModeIsExclusiveWithSystemProxy(t *testing.T) {
 	routes := func() []netip.Prefix { return []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")} }
-	peer := &fakePeer{active: true}
+	peer := app.NewProxyMode(&fakeSystemProxy{}, nil)
 	device := &fakeTunnel{name: "Mingin"}
 	started := 0
 	mode := app.NewTunMode(routes, nil, func(context.Context, []netip.Prefix, tun.Dial) (app.TunDevice, error) {
 		started++
 		return device, nil
 	})
-	mode.WithPeer(peer)
+	app.LinkModes(peer, mode)
 	ctx := context.Background()
+	t.Cleanup(func() { _ = peer.Close(ctx); _ = mode.Close(ctx) })
+	if err := peer.Set(ctx, true); err != nil {
+		t.Fatal(err)
+	}
 	if err := mode.Set(ctx, true); err == nil || !strings.Contains(err.Error(), "系统代理") {
 		t.Fatalf("系统代理开启时应拒绝启用 TUN，实际 %v", err)
 	}
 	if started != 0 || mode.Active() {
 		t.Fatal("拒绝后不应启动数据面")
 	}
-	peer.active = false
+	if err := peer.Set(ctx, false); err != nil {
+		t.Fatal(err)
+	}
 	if err := mode.Set(ctx, true); err != nil {
 		t.Fatal(err)
 	}
@@ -207,5 +207,97 @@ func waitForOnline(t *testing.T, service *app.Service) {
 		case <-deadline:
 			t.Fatal("接入点未上线")
 		}
+	}
+}
+
+type fakeRouteManager struct {
+	device     *fakeTunnel
+	installed  []netip.Prefix
+	installErr error
+	removeErr  error
+}
+
+func (r *fakeRouteManager) Install(_ context.Context, name string, prefixes []netip.Prefix) error {
+	if name != r.device.name || r.device.closed {
+		return errors.New("测试设备不可用")
+	}
+	r.installed = slices.Clone(prefixes)
+	return r.installErr
+}
+
+func (r *fakeRouteManager) Remove(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if r.device.closed && len(r.installed) != 0 {
+		return errors.New("设备在路由移除前关闭")
+	}
+	if r.removeErr != nil {
+		return r.removeErr
+	}
+	r.installed = nil
+	return nil
+}
+
+func TestTunRouteCleanupCanBeRetried(t *testing.T) {
+	prefixes := []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")}
+	for _, installFails := range []bool{false, true} {
+		device := &fakeTunnel{name: "Mingin0"}
+		mode := app.NewTunMode(func() []netip.Prefix { return prefixes }, nil,
+			func(context.Context, []netip.Prefix, tun.Dial) (app.TunDevice, error) { return device, nil })
+		blocked := errors.New("无法移除路由")
+		routes := &fakeRouteManager{device: device, removeErr: blocked}
+		if installFails {
+			routes.installErr = errors.New("部分路由安装失败")
+		}
+		mode.WithRoutes(routes)
+		ctx := t.Context()
+		err := mode.Set(ctx, true)
+		if installFails && (!errors.Is(err, routes.installErr) || !errors.Is(err, blocked)) || !installFails && err != nil {
+			t.Fatalf("启用 TUN 返回意外结果：%v", err)
+		}
+		if !slices.Equal(routes.installed, prefixes) {
+			t.Fatalf("接管网段 %v，预期 %v", routes.installed, prefixes)
+		}
+		if err := mode.Set(ctx, false); !errors.Is(err, blocked) || !mode.Active() || device.closed {
+			t.Fatalf("清理失败时应保留运行中的设备：%v", err)
+		}
+		routes.removeErr = nil
+		if err := mode.Set(ctx, false); err != nil || mode.Active() || !device.closed || len(routes.installed) != 0 {
+			t.Fatalf("重试后应清理路由并关闭设备：%v", err)
+		}
+	}
+}
+
+func TestNetworkModesConcurrentEnable(t *testing.T) {
+	proxy := app.NewProxyMode(&fakeSystemProxy{}, nil)
+	tunnel := app.NewTunMode(func() []netip.Prefix { return []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")} }, nil,
+		func(context.Context, []netip.Prefix, tun.Dial) (app.TunDevice, error) { return &fakeTunnel{}, nil })
+	app.LinkModes(proxy, tunnel)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	start, results := make(chan struct{}), make(chan error, 2)
+	for _, mode := range []app.Mode{proxy, tunnel} {
+		go func() {
+			<-start
+			results <- mode.Set(ctx, true)
+		}()
+	}
+	close(start)
+	successes := 0
+	for range 2 {
+		select {
+		case err := <-results:
+			if err == nil {
+				successes++
+			}
+		case <-ctx.Done():
+			t.Fatal("并发启用两个模式未返回")
+		}
+	}
+	defer proxy.Close(ctx)
+	defer tunnel.Close(ctx)
+	if successes != 1 || proxy.Active() == tunnel.Active() {
+		t.Fatal("并发启用后应只有一种接管模式运行")
 	}
 }

@@ -1,6 +1,8 @@
 // Package platform adapts Mingin to operating system network configuration.
 // The proxy files configure the system proxy on Windows and macOS and
-// restore it after a normal disable or an abnormal exit.
+// restore it after a normal disable or an abnormal exit. The route files
+// install the IPv4 routes of the TUN data plane on Windows and macOS and
+// remove them after a normal stop or an abnormal exit.
 package platform
 
 import (
@@ -10,7 +12,6 @@ import (
 	"fmt"
 	"net"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -330,33 +331,12 @@ func readJournal(path string) (journal, bool, error) {
 	return j, true, nil
 }
 
-// writeJournal replaces the journal atomically: a temp file in the same
-// directory, synced, then renamed over the target.
+// writeJournal replaces the journal atomically via the shared atomic file
+// writer used by every journal in this package.
 func writeJournal(path string, j journal) error {
 	data, err := json.MarshalIndent(j, "", "  ")
 	if err != nil {
 		return err
 	}
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return err
-	}
-	file, err := os.CreateTemp(dir, ".mingin-proxy-*.json")
-	if err != nil {
-		return err
-	}
-	tmp := file.Name()
-	defer os.Remove(tmp)
-	if _, err := file.Write(data); err != nil {
-		file.Close()
-		return err
-	}
-	if err := file.Sync(); err != nil {
-		file.Close()
-		return err
-	}
-	if err := file.Close(); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
+	return writeAtomicFile(path, data)
 }

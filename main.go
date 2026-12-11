@@ -6,6 +6,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -31,13 +32,24 @@ func main() {
 	}
 	appDir := filepath.Join(configDir, "mingin")
 	var settings *platform.Proxy
+	var routes *platform.Routes
 	var options workspace.NetworkOptions
+	var startupErrors []string
 	if platform.ProxySupported() {
 		settings, err = platform.OpenProxy(filepath.Join(appDir, "system-proxy.json"))
 		if err != nil {
-			options.StartupError = "系统代理恢复失败：" + err.Error()
-			logger.Print(options.StartupError)
+			startupErrors = append(startupErrors, "系统代理恢复失败："+err.Error())
 		}
+	}
+	if tun.Supported() && platform.RoutesSupported() {
+		routes, err = platform.OpenRoutes(filepath.Join(appDir, "tun-routes.json"))
+		if err != nil {
+			startupErrors = append(startupErrors, "TUN 路由恢复失败："+err.Error())
+		}
+	}
+	options.StartupError = strings.Join(startupErrors, "\n")
+	for _, problem := range startupErrors {
+		logger.Print(problem)
 	}
 	service, err := app.Open(filepath.Join(appDir, "config.json"), mygo.Secrets, nil)
 	if err != nil {
@@ -63,11 +75,11 @@ func main() {
 			}
 		}()
 	}
-	if tun.Supported() {
+	if routes != nil {
 		options.TUN = app.NewTunMode(service.IPv4Routes, service.DialContext, nil)
+		options.TUN.WithRoutes(routes)
 		if options.Proxy != nil {
-			options.Proxy.WithPeer(options.TUN)
-			options.TUN.WithPeer(options.Proxy)
+			app.LinkModes(options.Proxy, options.TUN)
 		}
 		defer func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)

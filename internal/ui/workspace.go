@@ -164,9 +164,11 @@ func (w *workspace) render() {
 			}
 		})
 		ui.Divider()
-		ui.Show(func() bool { return w.options.TUN != nil }, func() {
-			ui.Text("TUN 数据面目前支持 IPv4 TCP，目标路由需手动指向 Mingin 接口；连接或应用开关变化后请重新启用 TUN。").Style(muted, style.PaddingX(24), style.PaddingY(8))
-		})
+		if w.options.TUN != nil {
+			ui.Show(w.tunOn, func() {
+				ui.Text("TUN 转发 IPv4 TCP。接入点或应用变更后，重新启用 TUN 可更新系统路由。").Style(muted, style.PaddingX(24), style.PaddingY(8))
+			})
+		}
 		ui.Row().Style(style.Width(style.Fill), style.Height(style.Fill), style.Grow(1)).Children(func() {
 			w.sidebar()
 			ui.Divider()
@@ -216,29 +218,19 @@ func (w *workspace) toggleSystemProxy() {
 	w.run(func() error {
 		ctx, cancel := context.WithTimeout(w.ctx, 20*time.Second)
 		defer cancel()
+		defer w.postNetworkState(c)
 		wasTUNActive := enabled && w.options.TUN != nil && w.options.TUN.Active()
 		if wasTUNActive {
 			if err := w.options.TUN.Set(ctx, false); err != nil {
 				return fmt.Errorf("关闭 TUN 失败，未启用系统代理：%w", err)
 			}
-			c.Post(func() {
-				if w.ctx.Err() == nil {
-					w.tunOn.Set(false)
-				}
-			})
 		}
 		err := w.options.Proxy.Set(ctx, enabled)
-		if err != nil && wasTUNActive {
-			err = errors.Join(err, w.options.TUN.Set(ctx, true))
+		if err != nil && wasTUNActive && !w.options.Proxy.Active() {
+			restore, stop := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
+			defer stop()
+			err = errors.Join(err, w.options.TUN.Set(restore, true))
 		}
-		active := w.options.Proxy.Active()
-		tunActive := w.options.TUN != nil && w.options.TUN.Active()
-		c.Post(func() {
-			if w.ctx.Err() == nil {
-				w.proxyOn.Set(active)
-				w.tunOn.Set(tunActive)
-			}
-		})
 		return err
 	}, nil)
 }
@@ -249,31 +241,32 @@ func (w *workspace) toggleTUN() {
 	w.run(func() error {
 		ctx, cancel := context.WithTimeout(w.ctx, 30*time.Second)
 		defer cancel()
+		defer w.postNetworkState(c)
 		wasProxyActive := enabled && w.options.Proxy != nil && w.options.Proxy.Active()
 		if wasProxyActive {
 			if err := w.options.Proxy.Set(ctx, false); err != nil {
 				return fmt.Errorf("关闭系统代理失败，未启用 TUN：%w", err)
 			}
-			c.Post(func() {
-				if w.ctx.Err() == nil {
-					w.proxyOn.Set(false)
-				}
-			})
 		}
 		err := w.options.TUN.Set(ctx, enabled)
-		if err != nil && wasProxyActive {
-			err = errors.Join(err, w.options.Proxy.Set(ctx, true))
+		if err != nil && wasProxyActive && !w.options.TUN.Active() {
+			restore, stop := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
+			defer stop()
+			err = errors.Join(err, w.options.Proxy.Set(restore, true))
 		}
-		active := w.options.TUN.Active()
-		proxyActive := w.options.Proxy != nil && w.options.Proxy.Active()
-		c.Post(func() {
-			if w.ctx.Err() == nil {
-				w.tunOn.Set(active)
-				w.proxyOn.Set(proxyActive)
-			}
-		})
 		return err
 	}, nil)
+}
+
+func (w *workspace) postNetworkState(c *ui.Context) {
+	proxyActive := w.options.Proxy != nil && w.options.Proxy.Active()
+	tunActive := w.options.TUN != nil && w.options.TUN.Active()
+	c.Post(func() {
+		if w.ctx.Err() == nil {
+			w.proxyOn.Set(proxyActive)
+			w.tunOn.Set(tunActive)
+		}
+	})
 }
 
 func (w *workspace) sidebar() {
