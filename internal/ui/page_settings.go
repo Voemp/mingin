@@ -15,6 +15,11 @@ import (
 	"nelan/internal/ui/kit"
 )
 
+var thanksChevronRotateTransition = ui.Animate(&ui.Transition{
+	Animation: ui.Animation{Duration: kit.DurSelect, Ease: kit.EaseOut},
+	Pose:      true,
+})
+
 type thanksProject struct {
 	name string
 	desc string
@@ -346,7 +351,7 @@ func (w *workspace) renderSettingsPage() {
 							kit.Badge("v0.1.0", kit.ToneAccent)
 						})
 						ui.Text("多接入点 aTrust 桌面客户端").Style(kit.TextMuted)
-						ui.Text("作者 Voemp · 开源协议 AGPL-3.0").Style(kit.TextCaption)
+						ui.Text("开源协议 AGPL-3.0").Style(kit.TextCaption)
 					})
 					ui.Row().Style(style.Align(style.Center), style.Gap(8), style.NoShrink(true)).Children(func() {
 						kit.Button("导出配置",
@@ -378,33 +383,66 @@ func (w *workspace) renderSettingsPage() {
 
 				ui.Divider()
 
-				ui.Text("致谢开源项目").Style(kit.TextSection)
-				ui.Column().Style(style.Width(style.Fill), style.Gap(6)).Children(func() {
-					for _, proj := range openSourceThanks {
-						p := proj
-						ui.Row().Key("thanks-card-" + p.name).Label("thanks-card-" + p.name).Style(
-							style.Width(style.Fill),
-							style.Align(style.Center),
-							style.Gap(10),
-							style.Padding(8, 12),
-							style.Radius(10),
-							style.Background(kit.Tokens.CardBg),
-							style.BorderWidth(1),
-							style.BorderColor(kit.Tokens.Border),
-						).Children(func() {
-							ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(2)).Children(func() {
-								ui.Text(p.name).Style(kit.TextBody, style.FontWeight(style.Semibold))
-								ui.Text(p.desc).Style(kit.TextCaption)
-							})
-							kit.Button("GitHub",
-								kit.WithSize(kit.SizeSM),
-								kit.WithVariant(kit.ButtonSecondary),
-								kit.WithIcon(kit.IconExternalLink),
-								kit.WithAriaLabel("访问 "+p.name),
-								kit.WithOnClick(func() { c.OpenURL(p.url) }),
-							)
+				thanksExpanded := ui.NewSignal(false)
+
+				ui.ButtonBase().
+					Role(ui.RoleButton).
+					Key("btn-toggle-thanks").
+					Label("致谢开源项目").
+					Expanded(thanksExpanded).
+					Style(
+						style.Direction(style.Horizontal),
+						style.Width(style.Fill),
+						style.Align(style.Center),
+						style.Justify(style.SpaceBetween),
+						style.Padding(6, 8),
+						style.Radius(8),
+						style.Cursor(style.CursorPointer),
+						style.Hover(style.Background(kit.Tokens.SubCardHover)),
+						kit.HoverTransition,
+					).
+					OnClick(func() {
+						thanksExpanded.Set(!thanksExpanded.Peek())
+					}).
+					Children(func() {
+						ui.Row().Style(style.Align(style.Center), style.Gap(8)).Children(func() {
+							ui.Text("致谢开源项目").Style(kit.TextSection)
+							kit.Badge(fmt.Sprintf("%d 个", len(openSourceThanks)), kit.ToneNeutral, style.FontFeatures("tnum"))
 						})
-					}
+						kit.Icon(kit.IconChevronDown, 15, kit.Tokens.TextMuted).Style(
+							thanksChevronRotateTransition,
+							style.When(thanksExpanded, style.Rotate(180)),
+						)
+					})
+
+				ui.Show(thanksExpanded, func() {
+					ui.Column().Style(style.Width(style.Fill), style.Gap(6)).Children(func() {
+						for _, proj := range openSourceThanks {
+							p := proj
+							ui.Row().Key("thanks-card-" + p.name).Label("thanks-card-" + p.name).Style(
+								style.Width(style.Fill),
+								style.Align(style.Center),
+								style.Gap(10),
+								style.Padding(8, 12),
+								style.Radius(10),
+								style.Background(kit.Tokens.CardBg),
+								style.BorderWidth(1),
+								style.BorderColor(kit.Tokens.Border),
+							).Children(func() {
+								ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(2)).Children(func() {
+									ui.Text(p.name).Style(kit.TextBody, style.FontWeight(style.Semibold))
+									ui.Text(p.desc).Style(kit.TextCaption)
+								})
+								kit.Button("GitHub",
+									kit.WithSize(kit.SizeSM),
+									kit.WithVariant(kit.ButtonSecondary),
+									kit.WithIcon(kit.IconExternalLink),
+									kit.WithAriaLabel("访问 "+p.name),
+									kit.WithOnClick(func() { c.OpenURL(p.url) }),
+								)
+							})
+						}
+					})
 				})
 			}, style.Padding(14), style.Gap(10))
 		})

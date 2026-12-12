@@ -2070,6 +2070,12 @@ func TestNonClickableCardsHaveNoHoverWhileHeroGlows(t *testing.T) {
 	tt.Frame()
 	tt.Scroll(ui.Point{X: 600, Y: 400}, 0, 500)
 	tt.Frame()
+	if err := tt.Click("致谢开源项目"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	tt.Scroll(ui.Point{X: 600, Y: 400}, 0, 500)
+	tt.Frame()
 	assertNoCardHoverEffect("thanks-card-MyGo")
 
 	assertCleanUI(t, tt)
@@ -2368,4 +2374,74 @@ func TestOverridePageConfigCardAndLayout(t *testing.T) {
 		t.Fatalf("规则集模式不应显示 SOCKS5 状态标签：%v", ttOff.Texts())
 	}
 	assertCleanUI(t, ttOff)
+}
+
+func TestSettingsAboutAndCollapsibleThanks(t *testing.T) {
+	secrets := newMemSecrets()
+	service, err := app.Open(filepath.Join(t.TempDir(), "config.json"), secrets, func(_ context.Context, _ atrust.Settings, _ func(context.Context, atrust.Challenge) (atrust.Answer, error)) (app.Session, error) {
+		return &fakeSession{}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+
+	tt := ui.NewTester(workspace.View(service, network.DefaultSOCKSAddress, workspace.NetworkOptions{}), 1080, 700)
+	defer tt.Close()
+
+	if err := tt.Click("设置"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	tt.Scroll(ui.Point{X: 600, Y: 400}, 0, 500)
+	tt.Frame()
+
+	for _, txt := range tt.Texts() {
+		if strings.Contains(txt, "作者") || strings.Contains(txt, "Voemp") {
+			t.Fatalf("关于卡片不应包含作者信息，发现文本 %q (all=%v)", txt, tt.Texts())
+		}
+	}
+	if !tt.HasText("开源协议 AGPL-3.0") {
+		t.Fatalf("关于卡片应显示「开源协议 AGPL-3.0」：%v", tt.Texts())
+	}
+
+	thanksProjects := []string{"MyGo", "zju-connect", "sing-tun", "gVisor", "aTrustHub"}
+	for _, name := range thanksProjects {
+		if tt.HasText(name) {
+			t.Fatalf("致谢开源项目默认应折叠，不应显示 %q：%v", name, tt.Texts())
+		}
+	}
+	if btn, ok := tt.AccessByRole(ui.RoleButton, "致谢开源项目"); !ok || btn.Expanded {
+		t.Fatalf("致谢开源项目折叠按钮初始应为未展开状态：ok=%v btn=%+v", ok, btn)
+	}
+
+	if err := tt.Click("致谢开源项目"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Advance(240 * time.Millisecond)
+
+	if btn, ok := tt.AccessByRole(ui.RoleButton, "致谢开源项目"); !ok || !btn.Expanded {
+		t.Fatalf("点击致谢开源项目后应处于展开状态：ok=%v btn=%+v", ok, btn)
+	}
+	for _, name := range thanksProjects {
+		if !tt.HasText(name) {
+			t.Fatalf("展开致谢开源项目后应显示 %q：%v", name, tt.Texts())
+		}
+	}
+
+	if err := tt.Click("致谢开源项目"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Advance(240 * time.Millisecond)
+
+	if btn, ok := tt.AccessByRole(ui.RoleButton, "致谢开源项目"); !ok || btn.Expanded {
+		t.Fatalf("再次点击致谢开源项目后应恢复折叠状态：ok=%v btn=%+v", ok, btn)
+	}
+	for _, name := range thanksProjects {
+		if tt.HasText(name) {
+			t.Fatalf("折叠致谢开源项目后不应再显示 %q：%v", name, tt.Texts())
+		}
+	}
+
+	assertCleanUI(t, tt)
 }
