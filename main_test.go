@@ -2218,15 +2218,21 @@ func TestOverridePageConfigCardAndLayout(t *testing.T) {
 	}
 	tt.Frame()
 
-	// 1. YAML mode: guide text, SOCKS5 target badge, labels, aligned 36px controls, and generous code preview.
-	const (
-		yamlGuide    = "粘贴到 Clash Verge Rev / Mihomo 覆写中，自动把命中内网的流量转发到本机 SOCKS5"
-		jsGuide      = "在 Clash Verge Rev / Mihomo Party 中新建 JS 覆写脚本并粘贴，自动注入代理节点与规则"
-		ruleSetGuide = "作为 Mihomo Rule-Provider 规则集 payload 使用，仅导出规则列表（不含代理节点）"
-	)
-	if !tt.HasText(yamlGuide) || !tt.HasText("socks5://127.0.0.1:1080") {
-		t.Fatalf("YAML 模式缺少引导语或 SOCKS5 目标地址：%v", tt.Texts())
+	// 1. YAML mode: no guide comments, labels, aligned 36px controls, and generous code preview.
+	removedGuides := []string{
+		"粘贴到 Clash Verge Rev",
+		"在 Clash Verge Rev / Mihomo Party 中新建 JS 覆写脚本",
+		"作为 Mihomo Rule-Provider 规则集 payload 使用",
 	}
+	assertNoGuideText := func(mode string) {
+		t.Helper()
+		for _, g := range removedGuides {
+			if tt.HasText(g) {
+				t.Fatalf("%s 模式不应显示已移除的引导注释 %q：%v", mode, g, tt.Texts())
+			}
+		}
+	}
+	assertNoGuideText("YAML")
 	for _, wantText := range []string{"接入点范围", "代理节点名称", "规则筛选", "输出格式"} {
 		if !tt.HasText(wantText) {
 			t.Fatalf("覆写控制卡片缺少标签 %q：%v", wantText, tt.Texts())
@@ -2267,39 +2273,39 @@ func TestOverridePageConfigCardAndLayout(t *testing.T) {
 		t.Fatalf("YAML 模式下代理节点名称应可用：found=%v info=%+v", found, info)
 	}
 
-	// 2. JS mode: guide text updates, SOCKS5 target stays visible, proxy name stays enabled.
+	// 2. JS mode: no guide comments, proxy name stays enabled.
 	if err := tt.Click("JS 脚本"); err != nil {
 		t.Fatal(err)
 	}
 	tt.Advance(240 * time.Millisecond)
-	if !tt.HasText(jsGuide) || tt.HasText(yamlGuide) || !tt.HasText("socks5://127.0.0.1:1080") {
-		t.Fatalf("JS 模式引导语或 SOCKS5 目标不正确：%v", tt.Texts())
-	}
+	assertNoGuideText("JS")
 	if info, found := tt.AccessByRole(ui.RoleTextField, "代理节点名称"); !found || info.Disabled {
 		t.Fatalf("JS 模式下代理节点名称应可用：found=%v info=%+v", found, info)
 	}
 
-	// 3. RuleSet mode: guide text updates, SOCKS5 target hidden, proxy name disabled with hint.
+	// 3. RuleSet mode: no guide comments, proxy name disabled with hint.
 	if err := tt.Click("规则集"); err != nil {
 		t.Fatal(err)
 	}
 	tt.Advance(240 * time.Millisecond)
-	if !tt.HasText(ruleSetGuide) || tt.HasText("socks5://127.0.0.1:1080") || !tt.HasText("（规则集不使用）") {
-		t.Fatalf("规则集模式引导语或禁用提示不正确：%v", tt.Texts())
+	assertNoGuideText("规则集")
+	if !tt.HasText("（规则集不使用）") {
+		t.Fatalf("规则集模式缺少禁用提示：%v", tt.Texts())
 	}
 	if info, found := tt.AccessByRole(ui.RoleTextField, "代理节点名称"); !found || !info.Disabled {
 		t.Fatalf("规则集模式下代理节点名称应禁用：found=%v info=%+v", found, info)
 	}
 
-	// Switching back to YAML re-enables proxy name input and restores SOCKS5 badge.
+	// Switching back to YAML re-enables proxy name input and hides RuleSet hint.
 	if err := tt.Click("YAML 覆写"); err != nil {
 		t.Fatal(err)
 	}
 	tt.Advance(240 * time.Millisecond)
+	assertNoGuideText("YAML")
 	if info, found := tt.AccessByRole(ui.RoleTextField, "代理节点名称"); !found || info.Disabled {
 		t.Fatalf("切回 YAML 模式后代理节点名称应恢复可用：found=%v info=%+v", found, info)
 	}
-	if tt.HasText("（规则集不使用）") || !tt.HasText("socks5://127.0.0.1:1080") {
+	if tt.HasText("（规则集不使用）") {
 		t.Fatalf("切回 YAML 模式后状态未还原：%v", tt.Texts())
 	}
 
@@ -2379,32 +2385,6 @@ func TestOverridePageConfigCardAndLayout(t *testing.T) {
 	}
 
 	assertCleanUI(t, tt)
-
-	// 6. Disabled SOCKS5 shows warning badge in YAML & JS, hidden in RuleSet.
-	ttOff := ui.NewTester(workspace.View(service, "", workspace.NetworkOptions{}), 1080, 700)
-	defer ttOff.Close()
-	if err := ttOff.Click("覆写"); err != nil {
-		t.Fatal(err)
-	}
-	ttOff.Frame()
-	if !ttOff.HasText("SOCKS5 未启用") {
-		t.Fatalf("SOCKS5 未启用时 YAML 模式应提示警告标签：%v", ttOff.Texts())
-	}
-	if err := ttOff.Click("JS 脚本"); err != nil {
-		t.Fatal(err)
-	}
-	ttOff.Advance(240 * time.Millisecond)
-	if !ttOff.HasText("SOCKS5 未启用") {
-		t.Fatalf("SOCKS5 未启用时 JS 模式应提示警告标签：%v", ttOff.Texts())
-	}
-	if err := ttOff.Click("规则集"); err != nil {
-		t.Fatal(err)
-	}
-	ttOff.Advance(240 * time.Millisecond)
-	if ttOff.HasText("SOCKS5 未启用") {
-		t.Fatalf("规则集模式不应显示 SOCKS5 状态标签：%v", ttOff.Texts())
-	}
-	assertCleanUI(t, ttOff)
 }
 
 func TestSettingsAboutAndCollapsibleThanks(t *testing.T) {

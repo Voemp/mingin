@@ -186,9 +186,6 @@ func (w *workspace) renderOverridePage() {
 	isRuleSet := func() bool {
 		return w.overrideFormat.Get() == string(routing.OverrideRuleSet)
 	}
-	socksReady := func() bool {
-		return w.socksEnabled.Get() && w.socksErr.Get() == "" && w.socksAddr.Get() != ""
-	}
 
 	ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.Gap(0)).Children(func() {
 		// Header + Unified Configuration Card.
@@ -251,77 +248,6 @@ func (w *workspace) renderOverridePage() {
 			})
 
 			kit.Card(func() {
-				// Contextual guide line + local SOCKS5 target indicator.
-				ui.Row().Style(
-					style.Width(style.Fill),
-					style.Align(style.Center),
-					style.Justify(style.SpaceBetween),
-					style.Gap(10),
-					style.MinHeight(22),
-					style.Wrap(true),
-				).Children(func() {
-					ui.Row().Style(
-						style.Grow(1),
-						style.MinWidth(200),
-						style.Align(style.Center),
-						style.Gap(6),
-					).Children(func() {
-						kit.Icon(kit.IconInfo, 14, kit.Tokens.AccentFg)
-						ui.Text(func() string {
-							return overrideGuideText(w.overrideFormat.Get())
-						}).Style(
-							style.FontSize(12),
-							style.TextColor(kit.Tokens.TextSecondary),
-							style.Grow(1),
-							style.MinWidth(0),
-							style.MaxLines(2),
-						)
-					})
-
-					ui.Show(func() bool { return !isRuleSet() }, func() {
-						ui.Row().BaseStyle(
-							style.Direction(style.Horizontal),
-							style.Align(style.Center),
-							style.Justify(style.Center),
-							style.Height(22),
-							style.Padding(0, 8),
-							style.Radius(6),
-							style.BorderWidth(1),
-							style.NoShrink(true),
-						).Style(
-							style.Dynamic(func() style.Attr {
-								if socksReady() {
-									return style.Of(
-										style.Background(kit.Tokens.ControlBg),
-										style.BorderColor(kit.Tokens.Border),
-										style.TextColor(kit.Tokens.TextSecondary),
-									)
-								}
-								return style.Of(
-									style.Background(kit.Tokens.WarningSoft),
-									style.BorderColor(style.Transparent),
-									style.TextColor(kit.Tokens.Warning),
-								)
-							}),
-						).Key("override-socks-target").Children(func() {
-							ui.Text(func() string {
-								if socksReady() {
-									return "socks5://" + w.socksAddr.Get()
-								}
-								return "SOCKS5 未启用"
-							}).Style(
-								style.Font("monospace"),
-								style.FontSize(11),
-								style.FontWeight(style.Medium),
-								style.FontFeatures("tnum"),
-								style.SingleLine(true),
-								style.NoWrap(true),
-								style.PaddingBottom(1),
-							)
-						})
-					})
-				})
-
 				// Structured 2-column labeled inputs.
 				ui.Row().Style(
 					style.Width(style.Fill),
@@ -679,17 +605,6 @@ func renderOverrideCheckbox(sig *ui.Signal[bool], label, key string) {
 			style.NoWrap(true),
 		)
 	})
-}
-
-func overrideGuideText(format string) string {
-	switch routing.OverrideFormat(format) {
-	case routing.OverrideJS:
-		return "在 Clash Verge Rev / Mihomo Party 中新建 JS 覆写脚本并粘贴，自动注入代理节点与规则"
-	case routing.OverrideRuleSet:
-		return "作为 Mihomo Rule-Provider 规则集 payload 使用，仅导出规则列表（不含代理节点）"
-	default:
-		return "粘贴到 Clash Verge Rev / Mihomo 覆写中，自动把命中内网的流量转发到本机 SOCKS5"
-	}
 }
 
 func formatOverrideStatsBadge(res routing.OverrideResult) string {
