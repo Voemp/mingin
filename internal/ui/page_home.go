@@ -360,9 +360,7 @@ func (w *workspace) renderHomePage() {
 					},
 						style.Padding(12, 14),
 						style.Justify(style.Center),
-						style.Hover(style.BorderColor(kit.Tokens.BorderStrong), style.Background(kit.Tokens.SubCardHover)),
-						kit.HoverTransition,
-					)
+					).Key("home-socks-card").Label("home-socks-card")
 
 					// Bottom Row: System Proxy & TUN Mode tactile switch cards
 					ui.Row().Style(style.Width(style.Fill), style.Gap(10), style.Align(style.Stretch)).Children(func() {
@@ -406,9 +404,7 @@ func (w *workspace) renderHomePage() {
 							style.Padding(12, 14),
 							style.Justify(style.Center),
 							style.When(w.proxyOn.Get, style.BorderColor(kit.Tokens.AccentBorder)),
-							style.Hover(style.BorderColor(kit.Tokens.BorderStrong), style.Background(kit.Tokens.SubCardHover)),
-							kit.HoverTransition,
-						)
+						).Key("home-proxy-card").Label("home-proxy-card")
 
 						kit.Card(func() {
 							ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(10)).Children(func() {
@@ -450,9 +446,7 @@ func (w *workspace) renderHomePage() {
 							style.Padding(12, 14),
 							style.Justify(style.Center),
 							style.When(w.tunOn.Get, style.BorderColor(kit.Tokens.AccentBorder)),
-							style.Hover(style.BorderColor(kit.Tokens.BorderStrong), style.Background(kit.Tokens.SubCardHover)),
-							kit.HoverTransition,
-						)
+						).Key("home-tun-card").Label("home-tun-card")
 					})
 				})
 			})
@@ -785,11 +779,8 @@ func (w *workspace) renderProfileCard(id string) {
 				)
 			})
 		})
-	},
-		style.Hover(style.BorderColor(kit.Tokens.BorderStrong), style.Background(kit.Tokens.SubCardHover)),
-		kit.HoverTransition,
-	)
-	card.Key("profile-card-" + id)
+	})
+	card.Key("profile-card-" + id).Label("profile-card-" + id)
 }
 
 func countUniqueApps(resources []routing.Resource) int {

@@ -462,7 +462,7 @@ func (w *workspace) renderSettingsPage() {
 				ui.Column().Style(style.Width(style.Fill), style.Gap(6)).Children(func() {
 					for _, proj := range openSourceThanks {
 						p := proj
-						ui.Row().Style(
+						ui.Row().Key("thanks-card-" + p.name).Label("thanks-card-" + p.name).Style(
 							style.Width(style.Fill),
 							style.Align(style.Center),
 							style.Gap(10),
@@ -471,8 +471,6 @@ func (w *workspace) renderSettingsPage() {
 							style.Background(kit.Tokens.CardBg),
 							style.BorderWidth(1),
 							style.BorderColor(kit.Tokens.Border),
-							style.Hover(style.BorderColor(kit.Tokens.BorderStrong), style.Background(kit.Tokens.SubCardHover)),
-							kit.HoverTransition,
 						).Children(func() {
 							ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(2)).Children(func() {
 								ui.Text(p.name).Style(kit.TextBody, style.FontWeight(style.Semibold))

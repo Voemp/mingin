@@ -363,10 +363,8 @@ func (w *workspace) renderAppsPage() {
 								})
 							},
 								style.Padding(12, 16),
-								style.Hover(style.BorderColor(kit.Tokens.BorderStrong), style.Background(kit.Tokens.SubCardHover)),
-								kit.HoverTransition,
 							)
-							card.Key("app-card-" + a.ID)
+							card.Key("app-card-" + a.ID).Label("app-card-" + a.ID)
 						})
 					}).
 						EstimatedRowHeight(74).

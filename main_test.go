@@ -1897,3 +1897,147 @@ func TestHomeHeroCardHoverPortalGlow(t *testing.T) {
 
 	assertCleanUI(t, tt)
 }
+
+func TestNonClickableCardsHaveNoHoverWhileHeroGlows(t *testing.T) {
+	service, err := app.Open(filepath.Join(t.TempDir(), "config.json"), nil, func(_ context.Context, _ atrust.Settings, _ func(context.Context, atrust.Challenge) (atrust.Answer, error)) (app.Session, error) {
+		return &fakeSession{
+			resources: []routing.Resource{
+				{
+					AppID:     "app-oa",
+					AppName:   "OA 审批系统",
+					Domain:    "oa.example.com",
+					FirstPort: 443,
+					LastPort:  443,
+					Protocol:  "tcp",
+				},
+			},
+		}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+
+	if err := service.SaveProfile(store.Profile{
+		ID:       "p-office",
+		Name:     "办公网",
+		Gateway:  "office.example.com",
+		Method:   "auth/psw",
+		Username: "alice",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.SaveProfile(store.Profile{
+		ID:       "p-apps",
+		Name:     "内网应用点",
+		Gateway:  "apps.example.com",
+		Method:   "auth/psw",
+		Username: "bob",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	tt := ui.NewTester(workspace.View(service, network.DefaultSOCKSAddress, workspace.NetworkOptions{}), 1080, 700)
+	defer tt.Close()
+
+	assertNoCardHoverEffect := func(label string) {
+		t.Helper()
+		tt.MoveTo(ui.Point{X: 4, Y: 4})
+		tt.Advance(240 * time.Millisecond)
+
+		rect, ok := tt.Find(label)
+		if !ok {
+			t.Fatalf("未找到卡片 %q", label)
+		}
+		restImg := tt.Image()
+
+		// Hover on the card's top-padding area away from any child buttons or switches.
+		hoverPt := ui.Point{X: rect.X + rect.W/2, Y: rect.Y + 4}
+		tt.MoveTo(hoverPt)
+		tt.Advance(240 * time.Millisecond)
+		hoverImg := tt.Image()
+
+		minX := max(0, int(rect.X))
+		minY := max(0, int(rect.Y))
+		maxX := min(restImg.Bounds().Max.X, int(rect.X+rect.W))
+		maxY := min(restImg.Bounds().Max.Y, int(rect.Y+rect.H))
+		for y := minY; y < maxY; y++ {
+			for x := minX; x < maxX; x++ {
+				c1 := restImg.RGBAAt(x, y)
+				c2 := hoverImg.RGBAAt(x, y)
+				if c1 != c2 {
+					t.Fatalf("不可点击卡片 %q 在悬停时外观发生变化：pixel(%d,%d) rest=%+v hover=%+v", label, x, y, c1, c2)
+				}
+			}
+		}
+	}
+
+	// Home: SOCKS5 card, System Proxy card, TUN Mode card, and offline Profile card must have no hover effect.
+	for _, cardLabel := range []string{
+		"home-socks-card",
+		"home-proxy-card",
+		"home-tun-card",
+		"profile-card-p-office",
+	} {
+		assertNoCardHoverEffect(cardLabel)
+	}
+
+	// Home: heroCard MUST still glow on hover.
+	heroRect, ok := tt.Find("home-hero-card")
+	if !ok {
+		t.Fatal("未找到 home-hero-card")
+	}
+	const markScale = 1.24
+	tx := heroRect.X + heroRect.W - 100*markScale + 14
+	ty := heroRect.Y + heroRect.H - 100*markScale + 18
+	portalPt := image.Pt(int(tx+49*markScale), int(ty+54*markScale))
+	lumaAt := func(img *image.RGBA, pt image.Point) float64 {
+		c := img.RGBAAt(pt.X, pt.Y)
+		return 0.2126*float64(c.R) + 0.7152*float64(c.G) + 0.0722*float64(c.B)
+	}
+	tt.MoveTo(ui.Point{X: 4, Y: 4})
+	tt.Advance(240 * time.Millisecond)
+	heroRestLuma := lumaAt(tt.Image(), portalPt)
+	if err := tt.Hover("home-hero-card"); err != nil {
+		t.Fatalf("悬停 home-hero-card 失败：%v", err)
+	}
+	tt.Advance(260 * time.Millisecond)
+	heroHoverLuma := lumaAt(tt.Image(), portalPt)
+	if heroHoverLuma <= heroRestLuma+80 {
+		t.Fatalf("heroCard 悬停仍应触发门洞辉光：rest=%.1f hover=%.1f", heroRestLuma, heroHoverLuma)
+	}
+
+	// Connect p-apps so Apps page shows app-card-app-oa, then verify it has no hover effect.
+	if err := service.Connect("p-apps", "pw"); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, tt, "p-apps online", func() bool {
+		for _, p := range service.State().Profiles {
+			if p.ID == "p-apps" && p.Status == app.Online {
+				return true
+			}
+		}
+		return false
+	})
+
+	if err := tt.Click("应用"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if err := tt.Click("内网应用点"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Advance(240 * time.Millisecond)
+	assertNoCardHoverEffect("app-card-app-oa")
+
+	// Settings: Open-source thanks card rows must have no hover effect.
+	if err := tt.Click("设置"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	tt.Scroll(ui.Point{X: 600, Y: 400}, 0, 500)
+	tt.Frame()
+	assertNoCardHoverEffect("thanks-card-MyGo")
+
+	assertCleanUI(t, tt)
+}
