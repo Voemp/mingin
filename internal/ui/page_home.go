@@ -2,6 +2,7 @@ package workspace
 
 import (
 	"fmt"
+	"time"
 
 	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -22,6 +23,158 @@ var (
 		"M 14 92 L 14 48 A 28 28 0 0 1 70 48 L 70 92 L 60 92 L 60 48 A 18 18 0 0 0 24 48 L 24 92 Z",
 	)
 )
+
+const heroPortalGlowDuration = 260 * time.Millisecond
+
+// scalarTween smoothly interpolates a float32 inside a Draw callback without
+// allocating or writing reactive signals during paint.
+type scalarTween struct {
+	init     bool
+	from, to float32
+	shown    float32
+	start    time.Time
+	duration time.Duration
+	ease     ui.Easing
+}
+
+func newScalarTween(d time.Duration, ease ui.Easing) *scalarTween {
+	if ease == nil {
+		ease = kit.EaseOut
+	}
+	return &scalarTween{duration: d, ease: ease}
+}
+
+func (st *scalarTween) Step(p *ui.Painter, target float32) float32 {
+	if !st.init {
+		st.init = true
+		st.from, st.to, st.shown = target, target, target
+		return target
+	}
+	if p.ReduceMotion() || st.duration <= 0 {
+		st.from, st.to, st.shown = target, target, target
+		return target
+	}
+	now := p.Now()
+	if target != st.to {
+		// Retarget cleanly from the current interpolated intensity.
+		st.from = st.shown
+		st.to = target
+		st.start = now
+	}
+	if st.from == st.to {
+		st.shown = st.to
+		return st.shown
+	}
+	elapsed := now.Sub(st.start)
+	if elapsed >= st.duration {
+		st.from = st.to
+		st.shown = st.to
+		return st.shown
+	}
+	if elapsed <= 0 {
+		p.AnimationFrame()
+		st.shown = st.from
+		return st.shown
+	}
+	t := st.ease(float32(elapsed) / float32(st.duration))
+	st.shown = st.from + (st.to-st.from)*t
+	p.AnimationFrame()
+	return st.shown
+}
+
+// paintHeroPortalMark renders the double-archway watermark in the hero card and,
+// as glow rises from 0 to 1 on hover, illuminates the center portal doorway and
+// frosted glass arch edges like resources/icon.png.
+func paintHeroPortalMark(p *ui.Painter, r ui.Rect, glow float32) {
+	glow = min(max(glow, 0), 1)
+	p.Clip(r, 14, func() {
+		const markScale = 1.24
+		tx := r.X + r.W - 100*markScale + 14
+		ty := r.Y + r.H - 100*markScale + 18
+
+		if glow > 0.001 && r.W > 0 && r.H > 0 {
+			portalCX := tx + 49*markScale
+			portalCY := ty + 54*markScale
+			// Soft ambient portal bloom radiating outward into the Roxy blue backdrop.
+			p.FillRadialGradient(r, ui.RadialGradient{
+				Center: ui.Point{
+					X: (portalCX - r.X) / r.W,
+					Y: (portalCY - r.Y) / r.H,
+				},
+				Radius: 88 * markScale,
+				Oklab:  true,
+				Stops: []ui.GradientStop{
+					{Color: style.RGBA(232, 244, 255, 0.28*glow), At: 0},
+					{Color: style.RGBA(182, 218, 255, 0.14*glow), At: 0.45},
+					{Color: style.Transparent, At: 1},
+				},
+			}, 14)
+
+			// Tighter inner portal aura around the archway dome behind the arches.
+			p.FillRadialGradient(r, ui.RadialGradient{
+				Center: ui.Point{
+					X: (tx + 49*markScale - r.X) / r.W,
+					Y: (ty + 50*markScale - r.Y) / r.H,
+				},
+				Radius: 42 * markScale,
+				Oklab:  true,
+				Stops: []ui.GradientStop{
+					{Color: style.RGBA(255, 255, 255, 0.34*glow), At: 0},
+					{Color: style.RGBA(207, 228, 255, 0.18*glow), At: 0.55},
+					{Color: style.Transparent, At: 1},
+				},
+			}, 14)
+		}
+
+		p.Transform(ui.Scaling(markScale, markScale).Then(ui.Translation(tx, ty)), func() {
+			if glow <= 0.001 {
+				p.FillPath(heroArchBackPath, style.RGBA(255, 255, 255, 0.07))
+				p.FillPath(heroPortalHighlightPath, style.RGBA(255, 255, 255, 0.06))
+				p.FillPath(heroArchFrontPath, style.RGBA(255, 255, 255, 0.11))
+				return
+			}
+
+			// Back frosted glass arch catching portal light and subtle rim highlight.
+			p.FillPathGradient(heroArchBackPath, ui.LinearGradient{
+				Angle: 135,
+				Oklab: true,
+				From:  style.RGBA(242, 248, 255, 0.07+0.18*glow),
+				To:    style.RGBA(192, 222, 255, 0.07+0.08*glow),
+			})
+			p.StrokePath(heroArchBackPath, 2.2, style.RGBA(207, 228, 255, 0.16*glow))
+			p.StrokePath(heroArchBackPath, 0.85, style.RGBA(255, 255, 255, 0.34*glow))
+
+			// Center luminous portal doorway shining white -> ice-blue from the arch dome.
+			p.FillPathRadialGradient(heroPortalHighlightPath, ui.RadialGradient{
+				Center: ui.Point{X: 0.5, Y: 0.38},
+				Radius: 34,
+				Oklab:  true,
+				Stops: []ui.GradientStop{
+					{Color: style.RGBA(255, 255, 255, 0.06+0.88*glow), At: 0},
+					{Color: style.RGBA(232, 244, 255, 0.06+0.72*glow), At: 0.50},
+					{Color: style.RGBA(194, 224, 255, 0.06+0.42*glow), At: 1},
+				},
+			})
+			p.StrokePath(heroPortalHighlightPath, 2.8, style.RGBA(207, 228, 255, 0.28*glow))
+			p.StrokePath(heroPortalHighlightPath, 1.0, style.RGBA(255, 255, 255, 0.56*glow))
+
+			// Front frosted glass arch with translucent fill and specular rim gleam.
+			p.FillPathGradient(heroArchFrontPath, ui.LinearGradient{
+				Angle: 145,
+				Oklab: true,
+				From:  style.RGBA(255, 255, 255, 0.11+0.25*glow),
+				To:    style.RGBA(207, 228, 255, 0.11+0.11*glow),
+			})
+			p.StrokePath(heroArchFrontPath, 2.6, style.RGBA(207, 228, 255, 0.24*glow))
+			p.StrokePathGradient(heroArchFrontPath, 1.05, ui.LinearGradient{
+				Angle: 135,
+				Oklab: true,
+				From:  style.RGBA(255, 255, 255, 0.72*glow),
+				To:    style.RGBA(207, 228, 255, 0.28*glow),
+			})
+		})
+	})
+}
 
 func (w *workspace) renderHomePage() {
 	heroTone := func() kit.StatusTone {
@@ -54,6 +207,9 @@ func (w *workspace) renderHomePage() {
 		).Children(func() {
 			ui.Row().Style(style.Width(style.Fill), style.Gap(12), style.Align(style.Stretch)).Children(func() {
 				// Left Hero Status Card (Roxy Migurdia Blue gradient + translucent double-archway portal watermark).
+				heroHovered := ui.NewSignal(false)
+				glowTween := newScalarTween(heroPortalGlowDuration, kit.EaseOut)
+
 				heroCard := ui.Column().Style(
 					style.Grow(1),
 					style.Basis(0),
@@ -65,20 +221,23 @@ func (w *workspace) renderHomePage() {
 					ui.GradientFill(kit.HeroGradient),
 					style.BorderWidth(1),
 					style.BorderColor(style.RGBA(255, 255, 255, 0.18)),
+					style.Hover(style.BorderColor(style.RGBA(255, 255, 255, 0.34))),
+					kit.HoverTransition,
 					style.Shadow(kit.CardShadow),
 					style.Overflow(style.Clip),
-				)
+				).Key("home-hero-card").Label("home-hero-card")
+				heroCard.OnHover(func(in bool) {
+					heroHovered.Set(in)
+				})
+				ui.Watch(heroHovered.Get, func(_, _ bool) {
+					heroCard.Repaint()
+				})
 				heroCard.Draw(func(p *ui.Painter, r ui.Rect) {
-					p.Clip(r, 14, func() {
-						const markScale = 1.24
-						tx := r.X + r.W - 100*markScale + 14
-						ty := r.Y + r.H - 100*markScale + 18
-						p.Transform(ui.Scaling(markScale, markScale).Then(ui.Translation(tx, ty)), func() {
-							p.FillPath(heroArchBackPath, style.RGBA(255, 255, 255, 0.07))
-							p.FillPath(heroPortalHighlightPath, style.RGBA(255, 255, 255, 0.06))
-							p.FillPath(heroArchFrontPath, style.RGBA(255, 255, 255, 0.11))
-						})
-					})
+					target := float32(0)
+					if heroHovered.Peek() {
+						target = 1
+					}
+					paintHeroPortalMark(p, r, glowTween.Step(p, target))
 				})
 				heroCard.Children(func() {
 					// Top row: frosted live status pill + subtle caption
