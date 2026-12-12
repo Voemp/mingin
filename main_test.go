@@ -496,6 +496,272 @@ func TestAppsPageTabsAndSwitch(t *testing.T) {
 	assertCleanUI(t, tt)
 }
 
+func cropRGBABytes(img *image.RGBA, r ui.Rect) []byte {
+	b := img.Bounds()
+	x0 := max(b.Min.X, int(math.Floor(float64(r.X)))-2)
+	y0 := max(b.Min.Y, int(math.Floor(float64(r.Y)))-2)
+	x1 := min(b.Max.X, int(math.Ceil(float64(r.X+r.W)))+2)
+	y1 := min(b.Max.Y, int(math.Ceil(float64(r.Y+r.H)))+2)
+	var out []byte
+	for y := y0; y < y1; y++ {
+		off := (y-b.Min.Y)*img.Stride + (x0-b.Min.X)*4
+		out = append(out, img.Pix[off:off+(x1-x0)*4]...)
+	}
+	return out
+}
+
+func TestAppsPageUniformHeightExpandAndSmoothSwitch(t *testing.T) {
+	service, err := app.Open(filepath.Join(t.TempDir(), "config.json"), nil, func(_ context.Context, _ atrust.Settings, _ func(context.Context, atrust.Challenge) (atrust.Answer, error)) (app.Session, error) {
+		return &fakeSession{
+			resources: []routing.Resource{
+				{
+					AppID:     "app-alpha",
+					AppName:   "多端点门户",
+					Domain:    "portal.corp.example.com",
+					FirstPort: 443,
+					LastPort:  443,
+					Protocol:  "tcp",
+				},
+				{
+					AppID:     "app-alpha",
+					AppName:   "多端点门户",
+					First:     netip.MustParseAddr("10.10.1.10"),
+					Last:      netip.MustParseAddr("10.10.1.10"),
+					FirstPort: 8080,
+					LastPort:  8080,
+					Protocol:  "tcp",
+				},
+				{
+					AppID:     "app-alpha",
+					AppName:   "多端点门户",
+					First:     netip.MustParseAddr("10.10.1.11"),
+					Last:      netip.MustParseAddr("10.10.1.11"),
+					FirstPort: 8443,
+					LastPort:  8443,
+					Protocol:  "tcp",
+				},
+				{
+					AppID:     "app-alpha",
+					AppName:   "多端点门户",
+					Domain:    "sso.corp.example.com",
+					FirstPort: 443,
+					LastPort:  443,
+					Protocol:  "tcp",
+				},
+				{
+					AppID:     "app-alpha",
+					AppName:   "多端点门户",
+					First:     netip.MustParseAddr("10.10.2.20"),
+					Last:      netip.MustParseAddr("10.10.2.25"),
+					FirstPort: 22,
+					LastPort:  22,
+					Protocol:  "tcp",
+				},
+				{
+					AppID:     "app-beta",
+					AppName:   "单端点文档",
+					Domain:    "docs.corp.example.com",
+					FirstPort: 443,
+					LastPort:  443,
+					Protocol:  "tcp",
+				},
+			},
+		}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+
+	_ = service.SaveProfile(store.Profile{ID: "p-corp", Name: "研发内网", Gateway: "vpn.corp.example.com", Method: "auth/psw", Username: "u1"})
+	if err := service.Connect("p-corp", "pw"); err != nil {
+		t.Fatal(err)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if st := service.State(); len(st.Profiles) > 0 && st.Profiles[0].Status == app.Online {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	tt := ui.NewTester(workspace.View(service, network.DefaultSOCKSAddress, workspace.NetworkOptions{}), 1080, 700)
+	defer tt.Close()
+
+	if err := tt.Click("应用"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+
+	// 1. Both 5-endpoint and 1-endpoint cards start collapsed with identical height.
+	if !tt.HasText("portal.corp.example.com · 443 tcp") || !tt.HasText("+4 条") {
+		t.Fatalf("多端点应用折叠状态应展示首条端点和 +4 条按钮：%v", tt.Texts())
+	}
+	if tt.HasText("10.10.1.10 · 8080 tcp") || tt.HasText("10.10.2.20 – 10.10.2.25 · 22 tcp") {
+		t.Fatalf("折叠状态下不应提前显示其余端点：%v", tt.Texts())
+	}
+
+	cardAlpha, ok := tt.Find("app-card-app-alpha")
+	if !ok {
+		t.Fatal("未找到 app-card-app-alpha")
+	}
+	cardBeta, ok := tt.Find("app-card-app-beta")
+	if !ok {
+		t.Fatal("未找到 app-card-app-beta")
+	}
+	if math.Abs(float64(cardAlpha.H-cardBeta.H)) > 0.5 {
+		t.Fatalf("折叠状态下两张应用卡片高度应一致：alpha=%v beta=%v", cardAlpha.H, cardBeta.H)
+	}
+	if cardBeta.Y < cardAlpha.Y+cardAlpha.H {
+		t.Fatalf("折叠状态下第二张卡片不应与第一张重叠：alpha=%+v beta=%+v", cardAlpha, cardBeta)
+	}
+
+	swCollapsed, ok := tt.AccessByRole(ui.RoleSwitch, "多端点门户")
+	if !ok {
+		t.Fatal("未找到多端点门户开关")
+	}
+	initialSwitchOffsetY := swCollapsed.Bounds.Y - cardAlpha.Y
+
+	// 2. Expanding reveals all 5 endpoints, pushes card below cleanly, and keeps switch pinned top-right.
+	if err := tt.Click("+4 条"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Advance(240 * time.Millisecond)
+
+	if !tt.HasExactText("收起") || tt.HasText("+4 条") {
+		t.Fatalf("展开后按钮应切换为「收起」：%v", tt.Texts())
+	}
+	if btn, ok := tt.AccessByRole(ui.RoleButton, "展开 多端点门户"); !ok || !btn.Expanded {
+		t.Fatalf("展开后按钮无障碍 Expanded 状态应为 true：ok=%v btn=%+v", ok, btn)
+	}
+	wantEndpoints := []string{
+		"portal.corp.example.com · 443 tcp",
+		"10.10.1.10 · 8080 tcp",
+		"10.10.1.11 · 8443 tcp",
+		"sso.corp.example.com · 443 tcp",
+		"10.10.2.20 – 10.10.2.25 · 22 tcp",
+	}
+	for _, ep := range wantEndpoints {
+		if !tt.HasText(ep) {
+			t.Fatalf("展开后缺少端点 %q：%v", ep, tt.Texts())
+		}
+	}
+
+	expandedAlpha, ok := tt.Find("app-card-app-alpha")
+	if !ok {
+		t.Fatal("展开后未找到 app-card-app-alpha")
+	}
+	pushedBeta, ok := tt.Find("app-card-app-beta")
+	if !ok {
+		t.Fatal("展开后未找到 app-card-app-beta")
+	}
+	if expandedAlpha.H <= cardAlpha.H+40 {
+		t.Fatalf("展开后多端点卡片高度应明显增加：before=%v after=%v", cardAlpha.H, expandedAlpha.H)
+	}
+	if pushedBeta.Y <= cardBeta.Y+40 || pushedBeta.Y < expandedAlpha.Y+expandedAlpha.H {
+		t.Fatalf("展开后下方卡片应顺畅下移且无重叠：expandedAlpha=%+v pushedBeta=%+v prevBeta=%+v", expandedAlpha, pushedBeta, cardBeta)
+	}
+
+	swExpanded, ok := tt.AccessByRole(ui.RoleSwitch, "多端点门户")
+	if !ok {
+		t.Fatal("展开后未找到多端点门户开关")
+	}
+	expandedSwitchOffsetY := swExpanded.Bounds.Y - expandedAlpha.Y
+	if math.Abs(float64(expandedSwitchOffsetY-initialSwitchOffsetY)) > 0.5 {
+		t.Fatalf("展开后开关未固定在右侧顶部：initialOffsetY=%v expandedOffsetY=%v", initialSwitchOffsetY, expandedSwitchOffsetY)
+	}
+	if math.Abs(float64(swExpanded.Bounds.X-swCollapsed.Bounds.X)) > 0.5 {
+		t.Fatalf("展开后开关 X 坐标偏移：before=%v after=%v", swCollapsed.Bounds.X, swExpanded.Bounds.X)
+	}
+
+	// 3. Collapsing restores the exact original uniform height and card position.
+	if err := tt.Click("收起"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Advance(240 * time.Millisecond)
+
+	if !tt.HasText("+4 条") || tt.HasExactText("收起") || tt.HasText("10.10.1.10 · 8080 tcp") {
+		t.Fatalf("收起后应恢复单行端点显示：%v", tt.Texts())
+	}
+	if btn, ok := tt.AccessByRole(ui.RoleButton, "展开 多端点门户"); !ok || btn.Expanded {
+		t.Fatalf("收起后按钮无障碍 Expanded 状态应为 false：ok=%v btn=%+v", ok, btn)
+	}
+	recollapsedAlpha, ok := tt.Find("app-card-app-alpha")
+	if !ok {
+		t.Fatal("收起后未找到 app-card-app-alpha")
+	}
+	restoredBeta, ok := tt.Find("app-card-app-beta")
+	if !ok {
+		t.Fatal("收起后未找到 app-card-app-beta")
+	}
+	if math.Abs(float64(recollapsedAlpha.H-cardAlpha.H)) > 0.5 || math.Abs(float64(restoredBeta.Y-cardBeta.Y)) > 0.5 {
+		t.Fatalf("收起后未恢复初始高度与位置：alpha=(%v->%v) betaY=(%v->%v)", cardAlpha.H, recollapsedAlpha.H, cardBeta.Y, restoredBeta.Y)
+	}
+
+	// 4. Toggling switch animates smoothly across intermediate frames without row remount.
+	swBefore, ok := tt.AccessByRole(ui.RoleSwitch, "多端点门户")
+	if !ok || !swBefore.Checked {
+		t.Fatalf("切换前开关应处于开启状态：ok=%v info=%+v", ok, swBefore)
+	}
+	beforePixels := cropRGBABytes(tt.Image(), swBefore.Bounds)
+
+	if err := tt.Click("多端点门户"); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, tt, "backend disabled app-alpha", func() bool {
+		return service.State().Profiles[0].Disabled["app-alpha"]
+	})
+	for range 5 {
+		if !switchChecked(tt, "多端点门户") {
+			break
+		}
+		tt.Frame()
+	}
+	if switchChecked(tt, "多端点门户") {
+		t.Fatal("点击后多端点门户开关状态未变为关闭")
+	}
+
+	tt.Advance(60 * time.Millisecond)
+	if !tt.Animating() {
+		t.Fatal("开关切换 60ms 时应仍在执行过渡动画（若为 false 说明行被重建丢失了动画）")
+	}
+	midPixels := cropRGBABytes(tt.Image(), swBefore.Bounds)
+
+	tt.Advance(240 * time.Millisecond)
+	afterPixels := cropRGBABytes(tt.Image(), swBefore.Bounds)
+
+	if bytes.Equal(beforePixels, afterPixels) {
+		t.Fatal("开关切换前后渲染像素完全一致，未正确绘制状态变化")
+	}
+	if bytes.Equal(midPixels, beforePixels) || bytes.Equal(midPixels, afterPixels) {
+		t.Fatal("开关切换 60ms 中间帧像素与初始或终态相同，说明缺少平滑过渡动画")
+	}
+
+	// Filter pills still work accurately with Disabled state outside appSummary.
+	if err := tt.Click("已停用"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !tt.HasText("多端点门户") || tt.HasText("单端点文档") {
+		t.Fatalf("「已停用」筛选结果错误：%v", tt.Texts())
+	}
+	if err := tt.Click("已启用"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !tt.HasText("单端点文档") || tt.HasText("多端点门户") {
+		t.Fatalf("「已启用」筛选结果错误：%v", tt.Texts())
+	}
+	if err := tt.Click("全部"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+
+	// 5. Reactive graph remains completely clean.
+	assertCleanUI(t, tt)
+}
+
 func TestLogsPageCopyClearAndAutoScroll(t *testing.T) {
 	service, err := app.Open(filepath.Join(t.TempDir(), "config.json"), nil, nil)
 	if err != nil {

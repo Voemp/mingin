@@ -2,6 +2,7 @@ package workspace
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -14,11 +15,58 @@ import (
 	"nelan/internal/ui/kit"
 )
 
+var (
+	appChevronRotateTransition = ui.Animate(&ui.Transition{
+		Animation: ui.Animation{Duration: kit.DurSelect, Ease: kit.EaseOut},
+		Pose:      true,
+	})
+
+	appExpandButtonStyle = style.Of(
+		style.Direction(style.Horizontal),
+		style.Height(20),
+		style.Align(style.Center),
+		style.Gap(4),
+		style.Padding(0, 8),
+		style.Radius(6),
+		style.BorderWidth(1),
+		style.BorderColor(kit.Tokens.Border),
+		style.Background(kit.Tokens.ControlBg),
+		style.TextColor(kit.Tokens.TextSecondary),
+		style.Cursor(style.CursorPointer),
+		style.NoShrink(true),
+		style.Hover(
+			style.Background(kit.Tokens.ControlHover),
+			style.BorderColor(kit.Tokens.BorderStrong),
+			style.TextColor(kit.Tokens.TextPrimary),
+		),
+		kit.HoverTransition,
+	)
+
+	appExpandLabelStyle = style.Of(
+		style.FontSize(11.5),
+		style.FontWeight(style.Medium),
+		style.SingleLine(true),
+		style.NoWrap(true),
+		style.FontFeatures("tnum"),
+	)
+)
+
 type appSummary struct {
-	ID        string
-	Name      string
-	Endpoints string
-	Disabled  bool
+	ID            string
+	Name          string
+	Endpoints     []string
+	EndpointsText string
+}
+
+func sameAppSummary(a, b appSummary) bool {
+	return a.ID == b.ID &&
+		a.Name == b.Name &&
+		a.EndpointsText == b.EndpointsText &&
+		slices.Equal(a.Endpoints, b.Endpoints)
+}
+
+func sameAppSummaries(a, b []appSummary) bool {
+	return slices.EqualFunc(a, b, sameAppSummary)
 }
 
 type appCounts struct {
@@ -32,7 +80,7 @@ var appFilterOptions = []filterOption{
 	{id: "disabled", label: "已停用", key: "filter-apps-disabled"},
 }
 
-func summarizeApps(resources []routing.Resource, disabled map[string]bool) []appSummary {
+func summarizeApps(resources []routing.Resource) []appSummary {
 	if len(resources) == 0 {
 		return nil
 	}
@@ -66,10 +114,10 @@ func summarizeApps(resources []routing.Resource, disabled map[string]bool) []app
 			name = id
 		}
 		out = append(out, appSummary{
-			ID:        id,
-			Name:      name,
-			Endpoints: strings.Join(b.endpoints, "\n"),
-			Disabled:  disabled[id],
+			ID:            id,
+			Name:          name,
+			Endpoints:     b.endpoints,
+			EndpointsText: strings.Join(b.endpoints, "\n"),
 		})
 	}
 	return out
@@ -92,6 +140,7 @@ func formatResourceEndpoint(r routing.Resource) string {
 
 func (w *workspace) renderAppsPage() {
 	c := ui.Current()
+	expandedApps := ui.NewSignalFunc(map[string]bool{}, maps.Equal)
 
 	allApps := ui.NewMemoFunc(func() []appSummary {
 		st := w.state.Get()
@@ -99,14 +148,18 @@ func (w *workspace) renderAppsPage() {
 		if p.ID == "" || len(p.Resources) == 0 {
 			return nil
 		}
-		return summarizeApps(p.Resources, p.Disabled)
-	}, slices.Equal)
+		return summarizeApps(p.Resources)
+	}, sameAppSummaries)
 
 	appStats := ui.NewMemo(func() appCounts {
 		list := allApps.Get()
+		if len(list) == 0 {
+			return appCounts{}
+		}
+		disabled := lookup(w.state.Get(), w.appsTabID.Get()).Disabled
 		enabled := 0
 		for _, a := range list {
-			if !a.Disabled {
+			if !disabled[a.ID] {
 				enabled++
 			}
 		}
@@ -119,30 +172,34 @@ func (w *workspace) renderAppsPage() {
 			return nil
 		}
 		filter := w.appsFilter.Get()
+		var disabled map[string]bool
+		if filter == "enabled" || filter == "disabled" {
+			disabled = lookup(w.state.Get(), w.appsTabID.Get()).Disabled
+		}
 		q := strings.ToLower(strings.TrimSpace(w.appsSearch.Get()))
 		out := make([]appSummary, 0, len(list))
 		for _, a := range list {
 			switch filter {
 			case "enabled":
-				if a.Disabled {
+				if disabled[a.ID] {
 					continue
 				}
 			case "disabled":
-				if !a.Disabled {
+				if !disabled[a.ID] {
 					continue
 				}
 			}
 			if q != "" {
 				if !strings.Contains(strings.ToLower(a.Name), q) &&
 					!strings.Contains(strings.ToLower(a.ID), q) &&
-					!strings.Contains(strings.ToLower(a.Endpoints), q) {
+					!strings.Contains(strings.ToLower(a.EndpointsText), q) {
 					continue
 				}
 			}
 			out = append(out, a)
 		}
 		return out
-	}, slices.Equal)
+	}, sameAppSummaries)
 
 	ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.Gap(0)).Children(func() {
 		// Pinned profile tabs, batch actions & filter toolbar.
@@ -336,38 +393,96 @@ func (w *workspace) renderAppsPage() {
 
 				ui.Show(func() bool { return len(filteredApps.Get()) > 0 }, func() {
 					ui.List(filteredApps, func(a appSummary) string { return a.ID }, func(a appSummary, _ ui.ListRow) {
+						appID := a.ID
+						appName := a.Name
+						endpoints := a.Endpoints
+						firstEndpoint := ""
+						if len(endpoints) > 0 {
+							firstEndpoint = endpoints[0]
+						}
+						expandKey := tabID + ":" + appID
+						isExpanded := func() bool { return expandedApps.Get()[expandKey] }
+						checked := func() bool { return !lookup(w.state.Get(), tabID).Disabled[appID] }
+
 						ui.Box().Style(style.Width(style.Fill), style.PaddingBottom(10)).Children(func() {
 							card := kit.Card(func() {
-								ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(12)).Children(func() {
-									ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(4)).Children(func() {
-										ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(8), style.Wrap(true)).Children(func() {
-											ui.Text(a.Name).Style(kit.TextSection, style.MaxWidth(style.Fill))
-											if a.Name != a.ID {
-												kit.Badge(a.ID, kit.ToneNeutral)
+								ui.Row().Style(style.Width(style.Fill), style.Align(style.Start), style.Gap(12)).Children(func() {
+									ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(6)).Children(func() {
+										ui.Row().Style(style.Width(style.Fill), style.Height(22), style.Align(style.Center), style.Gap(8)).Children(func() {
+											ui.Text(appName).Style(kit.TextSection, style.SingleLine(true), style.NoWrap(true), style.MinWidth(0))
+											if appName != appID {
+												kit.Badge(appID, kit.ToneNeutral)
 											}
 										})
-										ui.Text(a.Endpoints).Style(kit.TextMuted, style.MaxWidth(style.Fill))
+
+										ui.Row().Style(style.Width(style.Fill), style.Height(20), style.Align(style.Center), style.Gap(8)).Children(func() {
+											ui.Text(firstEndpoint).Style(kit.TextMuted, style.SingleLine(true), style.Grow(1), style.MinWidth(0))
+											if len(endpoints) > 1 {
+												ui.ButtonBase().
+													Role(ui.RoleButton).
+													Key("app-expand-"+appID).
+													Label("展开 "+appName).
+													Expanded(isExpanded).
+													Style(appExpandButtonStyle).
+													OnClick(func() {
+														cur := expandedApps.Peek()
+														next := maps.Clone(cur)
+														if next == nil {
+															next = make(map[string]bool)
+														}
+														if next[expandKey] {
+															delete(next, expandKey)
+														} else {
+															next[expandKey] = true
+														}
+														expandedApps.Set(next)
+													}).
+													Children(func() {
+														ui.Text(func() string {
+															if isExpanded() {
+																return "收起"
+															}
+															return fmt.Sprintf("+%d 条", len(endpoints)-1)
+														}).Style(appExpandLabelStyle)
+														kit.Icon(kit.IconChevronDown, 12, style.Color{}).Style(
+															appChevronRotateTransition,
+															style.When(isExpanded, style.Rotate(180)),
+														)
+													})
+											}
+										})
+
+										if len(endpoints) > 1 {
+											ui.Show(isExpanded, func() {
+												ui.Column().Style(style.Width(style.Fill), style.Gap(3), style.PaddingTop(2)).Children(func() {
+													for _, ep := range endpoints[1:] {
+														endpoint := ep
+														ui.Text(endpoint).Style(kit.TextMuted, style.SingleLine(true), style.MaxWidth(style.Fill))
+													}
+												})
+											})
+										}
 									})
 
 									kit.ControlledSwitch(
-										func() bool { return !a.Disabled },
+										checked,
 										w.busy.Get,
 										func() {
-											enable := a.Disabled
-											w.run(func() error { return w.service.SetEnabled(tabID, a.ID, enable) }, nil)
+											enable := lookup(w.state.Peek(), tabID).Disabled[appID]
+											w.run(func() error { return w.service.SetEnabled(tabID, appID, enable) }, nil)
 										},
 										"",
-										"app-switch-"+a.ID,
-										kit.WithAriaLabel(a.Name),
+										"app-switch-"+appID,
+										kit.WithAriaLabel(appName),
 									)
 								})
 							},
 								style.Padding(12, 16),
 							)
-							card.Key("app-card-" + a.ID).Label("app-card-" + a.ID)
+							card.Key("app-card-" + appID).Label("app-card-" + appID)
 						})
 					}).
-						EstimatedRowHeight(74).
+						EstimatedRowHeight(84).
 						Style(style.Width(style.Fill), style.Grow(1), style.MinHeight(0)).
 						RowStyle(style.Radius(0))
 				})
