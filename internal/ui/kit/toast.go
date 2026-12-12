@@ -42,6 +42,9 @@ var (
 	toastCloseStyle = style.Of(
 		style.Size(26, 26),
 		style.Radius(7),
+		style.Align(style.Center),
+		style.Justify(style.Center),
+		style.NoShrink(true),
 		style.Cursor(style.CursorPointer),
 		style.TextColor(Tokens.TextMuted),
 		style.Hover(style.Background(Tokens.ControlHover), style.TextColor(Tokens.TextPrimary)),

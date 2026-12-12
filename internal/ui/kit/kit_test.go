@@ -821,6 +821,126 @@ func TestToastViewportAndAutoDismiss(t *testing.T) {
 	assertCleanReactiveGraph(t, tt)
 }
 
+func TestToastCloseButtonCenteredAndDismisses(t *testing.T) {
+	theme := LightTheme()
+	hoverBg := theme.Resolve(Tokens.ControlHover)
+
+	tt := ui.NewTester(func() {
+		c := ui.Current()
+		c.SetTheme(theme)
+		MountToastViewport()
+		ui.Column().Style(style.Padding(16), style.Gap(8)).Children(func() {
+			Button("Show Info", WithOnClick(func() { ToastInfo(c, "Checking") }))
+		})
+	}, 640, 420)
+
+	if err := tt.Click("Show Info"); err != nil {
+		t.Fatalf("click Show Info: %v", err)
+	}
+	tt.Advance(250 * time.Millisecond)
+	if !tt.HasText("Checking") {
+		t.Fatalf("expected toast text Checking, got %v", tt.Texts())
+	}
+
+	if err := tt.Hover("关闭"); err != nil {
+		t.Fatalf("hover 关闭: %v", err)
+	}
+	tt.Advance(200 * time.Millisecond)
+
+	btnInfo, ok := tt.AccessByRole(ui.RoleButton, "关闭")
+	if !ok {
+		t.Fatal("missing RoleButton 关闭 in accessibility tree")
+	}
+	btnRect, ok := tt.Find("关闭")
+	if !ok {
+		t.Fatal("tt.Find(关闭) failed")
+	}
+	if btnRect.W != 26 || btnRect.H != 26 || btnInfo.Bounds != btnRect {
+		t.Fatalf("close button bounds = %+v (access=%+v), want 26x26", btnRect, btnInfo.Bounds)
+	}
+
+	img := tt.Image()
+	x0, y0 := int(btnRect.X), int(btnRect.Y)
+	x1, y1 := int(btnRect.X+btnRect.W), int(btnRect.Y+btnRect.H)
+
+	absDiff := func(a, b uint8) int {
+		if a > b {
+			return int(a - b)
+		}
+		return int(b - a)
+	}
+	lum := func(r, g, b uint8) float64 {
+		return 0.2126*float64(r) + 0.7152*float64(g) + 0.0722*float64(b)
+	}
+	hoverLum := lum(hoverBg.R, hoverBg.G, hoverBg.B)
+
+	// Verify hover background is painted at the symmetric edge midpoints of the 26x26 button.
+	edgePoints := [][2]int{
+		{x0 + int(btnRect.W/2), y0 + 2},
+		{x0 + int(btnRect.W/2), y1 - 3},
+		{x0 + 2, y0 + int(btnRect.H/2)},
+		{x1 - 3, y0 + int(btnRect.H/2)},
+	}
+	for _, pt := range edgePoints {
+		px := img.RGBAAt(pt[0], pt[1])
+		if absDiff(px.R, hoverBg.R) > 4 || absDiff(px.G, hoverBg.G) > 4 || absDiff(px.B, hoverBg.B) > 4 {
+			t.Fatalf("close button hover bg at (%d,%d) = rgb(%d,%d,%d), want %v",
+				pt[0], pt[1], px.R, px.G, px.B, hoverBg)
+		}
+	}
+
+	// Find the bounding box of rendered IconClose glyph ink inside the 26x26 button.
+	minX, minY := x1, y1
+	maxX, maxY := x0-1, y0-1
+	inkPixels := 0
+	for y := y0; y < y1; y++ {
+		for x := x0; x < x1; x++ {
+			px := img.RGBAAt(x, y)
+			if hoverLum-lum(px.R, px.G, px.B) > 25 {
+				inkPixels++
+				if x < minX {
+					minX = x
+				}
+				if x > maxX {
+					maxX = x
+				}
+				if y < minY {
+					minY = y
+				}
+				if y > maxY {
+					maxY = y
+				}
+			}
+		}
+	}
+	if inkPixels < 12 {
+		t.Fatalf("expected rendered IconClose ink pixels inside %+v, got %d", btnRect, inkPixels)
+	}
+
+	leftMargin := minX - x0
+	rightMargin := (x1 - 1) - maxX
+	topMargin := minY - y0
+	bottomMargin := (y1 - 1) - maxY
+	if abs := leftMargin - rightMargin; abs < -1 || abs > 1 {
+		t.Fatalf("IconClose not horizontally centered in 26x26 close button: leftMargin=%d rightMargin=%d (ink=[%d..%d] in [%d..%d))",
+			leftMargin, rightMargin, minX, maxX, x0, x1)
+	}
+	if abs := topMargin - bottomMargin; abs < -1 || abs > 1 {
+		t.Fatalf("IconClose not vertically centered in 26x26 close button: topMargin=%d bottomMargin=%d (ink=[%d..%d] in [%d..%d))",
+			topMargin, bottomMargin, minY, maxY, y0, y1)
+	}
+
+	if err := tt.Click("关闭"); err != nil {
+		t.Fatalf("click 关闭: %v", err)
+	}
+	tt.Advance(250 * time.Millisecond)
+	if tt.HasText("Checking") {
+		t.Fatalf("expected toast to dismiss after clicking 关闭, texts=%v", tt.Texts())
+	}
+
+	assertCleanReactiveGraph(t, tt)
+}
+
 func TestUniformButtonAndBadgeHeights(t *testing.T) {
 	checkButtons := func(sz ButtonSize, wantH float32) {
 		t.Helper()
