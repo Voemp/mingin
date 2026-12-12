@@ -146,60 +146,64 @@ func (w *workspace) renderOverridePage() {
 	}
 
 	ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.Gap(0)).Children(func() {
-		w.pageHeader(
-			func() {
-				ui.Text("覆写").Key("page-title").Style(kit.TextHeading, style.SingleLine(true))
-				kit.Badge(func() string {
-					return formatOverrideStatsBadge(overrideResult.Get())
-				}, kit.ToneAccent, style.FontFeatures("tnum"))
-			},
-			func() {
-				kit.Button(func() string {
-					if copied.Get() {
-						return "已复制"
-					}
-					return "复制覆写"
-				},
-					kit.WithVariant(kit.ButtonPrimary),
-					kit.WithSize(kit.SizeMD),
-					kit.WithDynamicIcon(func() *ui.SVG {
-						if copied.Get() {
-							return kit.IconCheck
-						}
-						return kit.IconCopy
-					}),
-					kit.WithKey("btn-copy-override"),
-					kit.WithOnClick(func() {
-						res := overrideResult.Peek()
-						if res.Content == "" {
-							return
-						}
-						c.Clipboard().SetText(res.Content)
-						if resetCopyTimer != nil {
-							resetCopyTimer()
-						}
-						copied.Set(true)
-						resetCopyTimer = c.After(1500*time.Millisecond, func() {
-							copied.Set(false)
-						})
-						kit.ToastSuccess(c, "已复制"+overrideFormatToastLabel(w.overrideFormat.Peek()))
-					}),
-				)
-			},
-		)
-
 		// Compact controls area.
 		ui.Column().Style(
 			style.Width(style.Fill),
-			style.PaddingTop(14),
+			style.PaddingTop(18),
 			style.PaddingX(24),
 			style.PaddingBottom(10),
 			style.Gap(10),
 			style.NoShrink(true),
 		).Children(func() {
-			kit.Tabs(w.overrideFormat, func() []kit.TabItem {
-				return overrideFormatTabs
-			}, kit.WithKey("override-format-tabs"), kit.WithAriaLabel("覆写格式"))
+			ui.Row().Style(
+				style.Width(style.Fill),
+				style.Align(style.Center),
+				style.Justify(style.SpaceBetween),
+				style.Gap(10),
+				style.Wrap(true),
+			).Children(func() {
+				kit.Tabs(w.overrideFormat, func() []kit.TabItem {
+					return overrideFormatTabs
+				}, kit.WithKey("override-format-tabs"), kit.WithAriaLabel("覆写格式"))
+
+				ui.Row().Style(style.Align(style.Center), style.Gap(10), style.NoShrink(true)).Children(func() {
+					kit.Badge(func() string {
+						return formatOverrideStatsBadge(overrideResult.Get())
+					}, kit.ToneAccent, style.FontFeatures("tnum"))
+
+					kit.Button(func() string {
+						if copied.Get() {
+							return "已复制"
+						}
+						return "复制覆写"
+					},
+						kit.WithVariant(kit.ButtonPrimary),
+						kit.WithSize(kit.SizeMD),
+						kit.WithDynamicIcon(func() *ui.SVG {
+							if copied.Get() {
+								return kit.IconCheck
+							}
+							return kit.IconCopy
+						}),
+						kit.WithKey("btn-copy-override"),
+						kit.WithOnClick(func() {
+							res := overrideResult.Peek()
+							if res.Content == "" {
+								return
+							}
+							c.Clipboard().SetText(res.Content)
+							if resetCopyTimer != nil {
+								resetCopyTimer()
+							}
+							copied.Set(true)
+							resetCopyTimer = c.After(1500*time.Millisecond, func() {
+								copied.Set(false)
+							})
+							kit.ToastSuccess(c, "已复制"+overrideFormatToastLabel(w.overrideFormat.Peek()))
+						}),
+					)
+				})
+			})
 
 			ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(8), style.Wrap(true)).Children(func() {
 				kit.SelectDynamic(w.overrideScopeLabel, func() []string {

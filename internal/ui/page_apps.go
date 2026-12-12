@@ -145,82 +145,83 @@ func (w *workspace) renderAppsPage() {
 	}, slices.Equal)
 
 	ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.Gap(0)).Children(func() {
-		w.pageHeader(
-			func() {
-				ui.Text("应用").Key("page-title").Style(kit.TextHeading, style.SingleLine(true))
-				ui.Show(func() bool { return appStats.Get().total > 0 }, func() {
-					kit.StatusBadge(func() string {
-						s := appStats.Get()
-						return fmt.Sprintf("已启用 %d / %d", s.enabled, s.total)
-					}, kit.ToneAccent)
-				})
-			},
-			func() {
-				ui.Show(func() bool { return appStats.Get().total > 0 }, func() {
-					ui.Row().Style(style.Align(style.Center), style.Gap(8), style.NoShrink(true)).Children(func() {
-						kit.Button("全部启用",
-							kit.WithVariant(kit.ButtonSoftAccent),
-							kit.WithSize(kit.SizeSM),
-							kit.WithKey("btn-apps-enable-all"),
-							kit.WithDisabled(func() bool {
-								s := appStats.Get()
-								return w.busy.Get() || s.enabled == s.total
-							}),
-							kit.WithOnClick(func() {
-								tabID := w.appsTabID.Peek()
-								w.run(func() error { return w.service.SetAllEnabled(tabID, true) }, func() {
-									kit.ToastSuccess(c, "已全部启用应用")
-								})
-							}),
-						)
-						kit.Button("全部停用",
-							kit.WithVariant(kit.ButtonSecondary),
-							kit.WithSize(kit.SizeSM),
-							kit.WithKey("btn-apps-disable-all"),
-							kit.WithDisabled(func() bool {
-								s := appStats.Get()
-								return w.busy.Get() || s.enabled == 0
-							}),
-							kit.WithOnClick(func() {
-								tabID := w.appsTabID.Peek()
-								w.run(func() error { return w.service.SetAllEnabled(tabID, false) }, func() {
-									kit.ToastInfo(c, "已全部停用应用")
-								})
-							}),
-						)
-					})
-				})
-			},
-		)
-
-		// Pinned profile tabs & filter toolbar.
+		// Pinned profile tabs, batch actions & filter toolbar.
 		ui.Show(func() bool { return len(w.state.Get().Profiles) > 0 }, func() {
 			ui.Column().Style(
 				style.Width(style.Fill),
-				style.PaddingTop(14),
+				style.PaddingTop(18),
 				style.PaddingX(24),
 				style.PaddingBottom(12),
 				style.Gap(10),
 				style.NoShrink(true),
 			).Children(func() {
-				kit.Tabs(w.appsTabID, func() []kit.TabItem {
-					profiles := w.state.Get().Profiles
-					items := make([]kit.TabItem, 0, len(profiles))
-					for _, p := range profiles {
-						badge := ""
-						if n := countUniqueApps(p.Resources); n > 0 {
-							badge = strconv.Itoa(n)
-						} else if p.Status == app.Online {
-							badge = "在线"
-						}
-						items = append(items, kit.TabItem{
-							ID:    p.ID,
-							Label: p.Name,
-							Badge: badge,
+				ui.Row().Style(
+					style.Width(style.Fill),
+					style.Align(style.Center),
+					style.Justify(style.SpaceBetween),
+					style.Gap(10),
+					style.Wrap(true),
+				).Children(func() {
+					ui.Box().Style(style.Grow(1), style.MinWidth(180)).Children(func() {
+						kit.Tabs(w.appsTabID, func() []kit.TabItem {
+							profiles := w.state.Get().Profiles
+							items := make([]kit.TabItem, 0, len(profiles))
+							for _, p := range profiles {
+								badge := ""
+								if n := countUniqueApps(p.Resources); n > 0 {
+									badge = strconv.Itoa(n)
+								} else if p.Status == app.Online {
+									badge = "在线"
+								}
+								items = append(items, kit.TabItem{
+									ID:    p.ID,
+									Label: p.Name,
+									Badge: badge,
+								})
+							}
+							return items
+						}, kit.WithKey("apps-profile-tabs"), kit.WithAriaLabel("接入点标签页"))
+					})
+
+					ui.Show(func() bool { return appStats.Get().total > 0 }, func() {
+						ui.Row().Style(style.Align(style.Center), style.Gap(8), style.NoShrink(true)).Children(func() {
+							kit.StatusBadge(func() string {
+								s := appStats.Get()
+								return fmt.Sprintf("已启用 %d / %d", s.enabled, s.total)
+							}, kit.ToneAccent)
+							kit.Button("全部启用",
+								kit.WithVariant(kit.ButtonSoftAccent),
+								kit.WithSize(kit.SizeSM),
+								kit.WithKey("btn-apps-enable-all"),
+								kit.WithDisabled(func() bool {
+									s := appStats.Get()
+									return w.busy.Get() || s.enabled == s.total
+								}),
+								kit.WithOnClick(func() {
+									tabID := w.appsTabID.Peek()
+									w.run(func() error { return w.service.SetAllEnabled(tabID, true) }, func() {
+										kit.ToastSuccess(c, "已全部启用应用")
+									})
+								}),
+							)
+							kit.Button("全部停用",
+								kit.WithVariant(kit.ButtonSecondary),
+								kit.WithSize(kit.SizeSM),
+								kit.WithKey("btn-apps-disable-all"),
+								kit.WithDisabled(func() bool {
+									s := appStats.Get()
+									return w.busy.Get() || s.enabled == 0
+								}),
+								kit.WithOnClick(func() {
+									tabID := w.appsTabID.Peek()
+									w.run(func() error { return w.service.SetAllEnabled(tabID, false) }, func() {
+										kit.ToastInfo(c, "已全部停用应用")
+									})
+								}),
+							)
 						})
-					}
-					return items
-				}, kit.WithKey("apps-profile-tabs"), kit.WithAriaLabel("接入点标签页"))
+					})
+				})
 
 				ui.Show(func() bool { return appStats.Get().total > 0 }, func() {
 					ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(10), style.Wrap(true)).Children(func() {
@@ -247,7 +248,12 @@ func (w *workspace) renderAppsPage() {
 			style.Width(style.Fill),
 			style.Grow(1),
 			style.MinHeight(0),
-			style.PaddingTop(14),
+			style.PaddingTop(func() float32 {
+				if len(w.state.Get().Profiles) == 0 {
+					return 18
+				}
+				return 14
+			}),
 			style.PaddingX(24),
 			style.PaddingBottom(16),
 		).Children(func() {

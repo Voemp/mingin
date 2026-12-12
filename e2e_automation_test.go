@@ -17,6 +17,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -174,6 +175,25 @@ func (c *autoClient) pressKey(t *testing.T, winID int, key string) {
 		"window": winID,
 		"key":    key,
 		"action": "press",
+	})
+}
+
+func (c *autoClient) pressID(t *testing.T, winID int, id string) {
+	t.Helper()
+	c.call(t, "act", map[string]any{
+		"window": winID,
+		"id":     id,
+		"action": "press",
+	})
+}
+
+func (c *autoClient) setValue(t *testing.T, winID int, key, text string) {
+	t.Helper()
+	c.call(t, "act", map[string]any{
+		"window": winID,
+		"key":    key,
+		"action": "setValue",
+		"text":   text,
 	})
 }
 
@@ -405,7 +425,7 @@ func TestE2EAutomationLiveWindow(t *testing.T) {
 
 	client.idle(t, winID)
 	homeTree := client.tree(t, winID)
-	for _, wantKey := range []string{"sidebar", "sidebar-logo", "sidebar-toggle", "nav-home", "nav-apps", "nav-override", "nav-logs", "nav-settings", "btn-add-profile", "home-socks-icon", "home-proxy-icon", "page-title"} {
+	for _, wantKey := range []string{"sidebar", "sidebar-logo", "sidebar-toggle", "main-card", "nav-home", "nav-apps", "nav-override", "nav-logs", "nav-settings", "btn-add-profile", "home-socks-icon", "home-proxy-icon"} {
 		if !treeHasKey(homeTree, wantKey) {
 			t.Fatalf("首页 UI 树缺少 key %q", wantKey)
 		}
@@ -416,44 +436,45 @@ func TestE2EAutomationLiveWindow(t *testing.T) {
 		}
 	}
 
-	assertCommonPageGeometry := func(pageName string, tr autoTree, refTitle *autoNode, rightBtnKey string) {
+	assertCommonPageGeometry := func(pageName string, tr autoTree, ctrlKeys ...string) {
 		t.Helper()
+		if treeHasKey(tr, "page-header") {
+			t.Fatalf("[%s] 不应再存在 page-header 节点", pageName)
+		}
+		if treeHasKey(tr, "page-title") {
+			t.Fatalf("[%s] 不应再存在 page-title 节点", pageName)
+		}
 		sb := findNodeByKey(t, tr, "sidebar")
+		mainCard := findNodeByKey(t, tr, "main-card")
 		logo := findNodeByKey(t, tr, "sidebar-logo")
 		logoImg := findNodeByKey(t, tr, "sidebar-logo-image")
-		header := findNodeByKey(t, tr, "page-header")
 		assertNear(t, pageName+" sidebar.Y", sb.Bounds.Y, 32, 0.5)
-		assertNear(t, pageName+" page-header.Y", header.Bounds.Y, 33, 0.5)
-		assertNear(t, pageName+" page-header.Height", header.Bounds.Height, 56, 0.5)
-		logoCenterY := logo.Bounds.Y + logo.Bounds.Height/2
-		logoImgCenterY := logoImg.Bounds.Y + logoImg.Bounds.Height/2
-		headerCenterY := header.Bounds.Y + header.Bounds.Height/2
-		assertNear(t, pageName+" sidebar-logo centerY vs page-header centerY", logoCenterY, headerCenterY, 1.0)
-		assertNear(t, pageName+" sidebar-logo-image centerY vs page-header centerY", logoImgCenterY, headerCenterY, 1.0)
-		if rightBtnKey != "" {
-			btn := findNodeByKey(t, tr, rightBtnKey)
+		assertNear(t, pageName+" main-card.Y vs sidebar.Y", mainCard.Bounds.Y, sb.Bounds.Y, 0.5)
+		for _, ctrlKey := range ctrlKeys {
+			btn := findNodeByKey(t, tr, ctrlKey)
+			if btn.Bounds.Width <= 0 || btn.Bounds.Height <= 0 {
+				t.Fatalf("[%s] 控件 %q 尺寸异常: %+v", pageName, ctrlKey, btn.Bounds)
+			}
 			if btn.Bounds.Y < 32 {
-				t.Fatalf("[%s] 页眉按钮 %q 顶边 %.2f 侵入 32px 标题栏控件区", pageName, rightBtnKey, btn.Bounds.Y)
+				t.Fatalf("[%s] 控件 %q 顶边 %.2f 侵入 32px 标题栏控件区", pageName, ctrlKey, btn.Bounds.Y)
+			}
+			if btn.Bounds.X < mainCard.Bounds.X-0.5 ||
+				btn.Bounds.Y < mainCard.Bounds.Y-0.5 ||
+				btn.Bounds.X+btn.Bounds.Width > mainCard.Bounds.X+mainCard.Bounds.Width+0.5 ||
+				btn.Bounds.Y+btn.Bounds.Height > mainCard.Bounds.Y+mainCard.Bounds.Height+0.5 {
+				t.Fatalf("[%s] 控件 %q 越出 main-card (%+v): %+v", pageName, ctrlKey, mainCard.Bounds, btn.Bounds)
 			}
 			t.Logf("[%s] %s bounds=(%.2f, %.2f, %.2fx%.2f)",
-				pageName, rightBtnKey, btn.Bounds.X, btn.Bounds.Y, btn.Bounds.Width, btn.Bounds.Height)
+				pageName, ctrlKey, btn.Bounds.X, btn.Bounds.Y, btn.Bounds.Width, btn.Bounds.Height)
 		}
-		title := findNodeByKey(t, tr, "page-title")
-		if refTitle != nil {
-			assertNear(t, pageName+" page-title.X", title.Bounds.X, refTitle.Bounds.X, 0.5)
-			assertNear(t, pageName+" page-title.Y", title.Bounds.Y, refTitle.Bounds.Y, 0.5)
-			assertNear(t, pageName+" page-title.Height", title.Bounds.Height, refTitle.Bounds.Height, 0.5)
-		}
-		t.Logf("[%s] sidebar.Y=%.2f sidebar-logo=(%.2f, %.2f, %.2fx%.2f, centerY=%.2f) sidebar-logo-image=(%.2f, %.2f, %.2fx%.2f, centerY=%.2f) page-header=(%.2f, %.2f, %.2fx%.2f, centerY=%.2f) page-title=(%.2f, %.2f, %.2fx%.2f)",
+		t.Logf("[%s] sidebar.Y=%.2f main-card=(%.2f, %.2f, %.2fx%.2f) sidebar-logo=(%.2f, %.2f, %.2fx%.2f) sidebar-logo-image=(%.2f, %.2f, %.2fx%.2f)",
 			pageName, sb.Bounds.Y,
-			logo.Bounds.X, logo.Bounds.Y, logo.Bounds.Width, logo.Bounds.Height, logoCenterY,
-			logoImg.Bounds.X, logoImg.Bounds.Y, logoImg.Bounds.Width, logoImg.Bounds.Height, logoImgCenterY,
-			header.Bounds.X, header.Bounds.Y, header.Bounds.Width, header.Bounds.Height, headerCenterY,
-			title.Bounds.X, title.Bounds.Y, title.Bounds.Width, title.Bounds.Height)
+			mainCard.Bounds.X, mainCard.Bounds.Y, mainCard.Bounds.Width, mainCard.Bounds.Height,
+			logo.Bounds.X, logo.Bounds.Y, logo.Bounds.Width, logo.Bounds.Height,
+			logoImg.Bounds.X, logoImg.Bounds.Y, logoImg.Bounds.Width, logoImg.Bounds.Height)
 	}
 
-	homeTitle := findNodeByKey(t, homeTree, "page-title")
-	assertCommonPageGeometry("Home", homeTree, nil, "btn-add-profile")
+	assertCommonPageGeometry("Home", homeTree, "btn-add-profile")
 
 	// Verify sidebar-toggle sits directly above nav-settings at the bottom of the sidebar.
 	toggleNode := findNodeByKey(t, homeTree, "sidebar-toggle")
@@ -572,7 +593,7 @@ func TestE2EAutomationLiveWindow(t *testing.T) {
 	if !treeHasLabel(appsTree, "接入点未连接") {
 		t.Fatalf("切换到应用页面后未显示预期内容")
 	}
-	assertCommonPageGeometry("Apps", appsTree, &homeTitle, "")
+	assertCommonPageGeometry("Apps", appsTree, "apps-profile-tabs")
 	savePNGBytesIfConfigured(t, "live_04_apps.png", client.capturePNG(t, winID))
 
 	// 4b. Override page
@@ -582,13 +603,18 @@ func TestE2EAutomationLiveWindow(t *testing.T) {
 	if !treeHasKey(overrideTree, "btn-copy-override") || !treeHasLabel(overrideTree, "YAML 覆写") {
 		t.Fatalf("切换到覆写页面后未显示预期内容")
 	}
-	assertCommonPageGeometry("Override", overrideTree, &homeTitle, "btn-copy-override")
+	assertCommonPageGeometry("Override", overrideTree, "btn-copy-override")
 	for _, ctrlKey := range []string{"select-override-scope", "input-override-proxy-name", "input-route-test", "btn-run-route-test", "btn-copy-override"} {
 		ctrlNode := findNodeByKey(t, overrideTree, ctrlKey)
 		assertNear(t, "Override "+ctrlKey+".Height", ctrlNode.Bounds.Height, 36, 0.5)
 		t.Logf("[Override] %s bounds=(%.2f, %.2f, %.2f x %.2f)", ctrlKey, ctrlNode.Bounds.X, ctrlNode.Bounds.Y, ctrlNode.Bounds.Width, ctrlNode.Bounds.Height)
 	}
 	savePNGBytesIfConfigured(t, "live_04b_override.png", client.capturePNG(t, winID))
+	client.pressKey(t, winID, "btn-copy-override")
+	client.idle(t, winID)
+	if afterCopy := client.tree(t, winID); !treeHasLabel(afterCopy, "已复制") {
+		t.Fatalf("点击 btn-copy-override 后未显示「已复制」状态")
+	}
 
 	// 5. Logs page
 	client.pressKey(t, winID, "nav-logs")
@@ -597,8 +623,16 @@ func TestE2EAutomationLiveWindow(t *testing.T) {
 	if !treeHasKey(logsTree, "switch-auto-scroll") {
 		t.Fatalf("切换到日志页面后缺少 switch-auto-scroll")
 	}
-	assertCommonPageGeometry("Logs", logsTree, &homeTitle, "btn-clear-logs")
+	assertCommonPageGeometry("Logs", logsTree, "switch-auto-scroll", "btn-copy-logs", "btn-clear-logs")
 	savePNGBytesIfConfigured(t, "live_05_logs.png", client.capturePNG(t, winID))
+	clearLogsNode := findNodeByKey(t, logsTree, "btn-clear-logs")
+	if !nodeHasState(clearLogsNode, "disabled") {
+		client.pressKey(t, winID, "btn-clear-logs")
+		client.idle(t, winID)
+		if afterClear := client.tree(t, winID); !treeHasLabel(afterClear, "暂无运行日志") {
+			t.Fatalf("点击 btn-clear-logs 后未显示「暂无运行日志」")
+		}
+	}
 
 	// 6. Settings page
 	client.pressKey(t, winID, "nav-settings")
@@ -607,8 +641,63 @@ func TestE2EAutomationLiveWindow(t *testing.T) {
 	if !treeHasLabel(settingsTree, "网络与代理") {
 		t.Fatalf("切换到设置页面后缺少「网络与代理」")
 	}
-	assertCommonPageGeometry("Settings", settingsTree, &homeTitle, "btn-save-settings")
+	if treeHasKey(settingsTree, "btn-save-settings") || treeHasKey(settingsTree, "btn-reset-settings") || treeHasLabel(settingsTree, "保存设置") {
+		t.Fatalf("设置页面不应再存在手动保存/重置按钮")
+	}
+	assertCommonPageGeometry("Settings", settingsTree, "input-listen-addr", "input-socks-port", "select-routing-mode", "switch-auto-reconnect")
 	savePNGBytesIfConfigured(t, "live_06_settings.png", client.capturePNG(t, winID))
+
+	// Verify discrete controls save immediately.
+	client.pressKey(t, winID, "switch-auto-reconnect")
+	client.idle(t, winID)
+	if sw := findNodeByKey(t, client.tree(t, winID), "switch-auto-reconnect"); nodeHasState(sw, "checked") {
+		t.Fatalf("点击 switch-auto-reconnect 后应取消选中：states=%v", sw.States)
+	}
+
+	client.pressKey(t, winID, "select-routing-mode")
+	client.idle(t, winID)
+	popupTree := client.tree(t, winID)
+	var bypassID string
+	for _, n := range popupTree.Nodes {
+		if n.Label == "按应用分流（含 SOCKS5 直连）" {
+			bypassID = n.ID
+			break
+		}
+	}
+	if bypassID == "" {
+		t.Fatalf("打开 select-routing-mode 后未找到「按应用分流（含 SOCKS5 直连）」选项")
+	}
+	client.pressID(t, winID, bypassID)
+	client.idle(t, winID)
+	if sel := findNodeByKey(t, client.tree(t, winID), "select-routing-mode"); sel.Value != "按应用分流（含 SOCKS5 直连）" {
+		t.Fatalf("选择分流模式后 value = %q, want %q", sel.Value, "按应用分流（含 SOCKS5 直连）")
+	}
+
+	// Verify text fields auto-save after 350ms debounce.
+	nextPort := reserveFreeLoopbackPort(t)
+	client.setValue(t, winID, "input-listen-addr", "localhost")
+	client.setValue(t, winID, "input-socks-port", strconv.Itoa(nextPort))
+	time.Sleep(500 * time.Millisecond)
+	client.idle(t, winID)
+
+	updatedTree := client.tree(t, winID)
+	if addrNode := findNodeByKey(t, updatedTree, "input-listen-addr"); addrNode.Value != "localhost" {
+		t.Fatalf("input-listen-addr value = %q, want localhost", addrNode.Value)
+	}
+	if portNode := findNodeByKey(t, updatedTree, "input-socks-port"); portNode.Value != strconv.Itoa(nextPort) {
+		t.Fatalf("input-socks-port value = %q, want %d", portNode.Value, nextPort)
+	}
+
+	diskCfg, err := store.Load(filepath.Join(cfgDir, "config.json"))
+	if err != nil {
+		t.Fatalf("读取自动保存后的 config.json 失败：%v", err)
+	}
+	if diskCfg.Settings.ListenAddress != "localhost" ||
+		diskCfg.Settings.SOCKSPort != nextPort ||
+		diskCfg.Settings.RoutingMode != store.RoutingModeBypassDirect ||
+		diskCfg.Settings.IsAutoReconnect() {
+		t.Fatalf("自动保存写入磁盘的设置不匹配：%+v", diskCfg.Settings)
+	}
 }
 
 func makeRichCaptchaPNG(t *testing.T, w, h int) []byte {

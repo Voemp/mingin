@@ -43,27 +43,12 @@ func (w *workspace) renderHomePage() {
 	}
 
 	ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.Gap(0)).Children(func() {
-		w.pageHeader(
-			func() {
-				ui.Text("首页").Key("page-title").Style(kit.TextHeading, style.SingleLine(true))
-			},
-			func() {
-				kit.Button("添加接入点",
-					kit.WithVariant(kit.ButtonPrimary),
-					kit.WithSize(kit.SizeMD),
-					kit.WithIcon(kit.IconPlus),
-					kit.WithKey("btn-add-profile"),
-					kit.WithOnClick(w.openNewProfileModal),
-				)
-			},
-		)
-
 		// Pinned 3-zone Asymmetric Bento Control Deck (never scrolls).
 		ui.Column().Style(
 			style.Width(style.Fill),
-			style.PaddingTop(14),
+			style.PaddingTop(18),
 			style.PaddingX(24),
-			style.PaddingBottom(12),
+			style.PaddingBottom(14),
 			style.Gap(10),
 			style.NoShrink(true),
 		).Children(func() {
@@ -348,9 +333,37 @@ func (w *workspace) renderHomePage() {
 
 		ui.Divider()
 
+		// Pinned Profiles section header bar above the scrollable profile list.
+		ui.Row().Style(
+			style.Width(style.Fill),
+			style.PaddingTop(14),
+			style.PaddingX(24),
+			style.PaddingBottom(10),
+			style.Align(style.Center),
+			style.Justify(style.SpaceBetween),
+			style.Gap(10),
+			style.NoShrink(true),
+		).Children(func() {
+			ui.Row().Style(style.Align(style.Center), style.Gap(8)).Children(func() {
+				ui.Text("接入点").Style(kit.TextSection)
+				ui.Show(func() bool { return len(w.state.Get().Profiles) > 0 }, func() {
+					kit.Badge(func() string {
+						return fmt.Sprintf("%d 个", len(w.state.Get().Profiles))
+					}, kit.ToneNeutral, style.FontFeatures("tnum"))
+				})
+			})
+			kit.Button("添加接入点",
+				kit.WithVariant(kit.ButtonPrimary),
+				kit.WithSize(kit.SizeSM),
+				kit.WithIcon(kit.IconPlus),
+				kit.WithKey("btn-add-profile"),
+				kit.WithOnClick(w.openNewProfileModal),
+			)
+		})
+
 		// Bottom scrollable profile list.
 		ui.ScrollView().Style(style.Width(style.Fill), style.Grow(1), style.MinHeight(0)).Children(func() {
-			ui.Column().Style(style.Width(style.Fill), style.PaddingTop(14), style.PaddingX(24), style.PaddingBottom(20)).Children(func() {
+			ui.Column().Style(style.Width(style.Fill), style.PaddingTop(2), style.PaddingX(24), style.PaddingBottom(20)).Children(func() {
 				ui.Show(func() bool { return len(w.state.Get().Profiles) == 0 }, func() {
 					kit.EmptyState(
 						kit.IconServer,

@@ -57,48 +57,10 @@ func (w *workspace) renderLogsPage() {
 	}, slices.Equal)
 
 	ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.Gap(0)).Children(func() {
-		w.pageHeader(
-			func() {
-				ui.Text("日志").Key("page-title").Style(kit.TextHeading, style.SingleLine(true))
-				kit.Badge(func() string {
-					total := len(w.logs.Get())
-					shown := len(filteredLogs.Get())
-					if w.logsLevel.Get() == "" && strings.TrimSpace(w.logsSearch.Get()) == "" {
-						return fmt.Sprintf("%d 条", total)
-					}
-					return fmt.Sprintf("%d / %d 条", shown, total)
-				}, kit.ToneAccent, style.FontFeatures("tnum"))
-			},
-			func() {
-				kit.Switch(w.autoScrollLogs, "自动滚动", kit.WithKey("switch-auto-scroll"))
-
-				renderCopyButton(
-					"btn-copy-logs",
-					"复制全部",
-					func() bool { return len(w.logs.Get()) == 0 },
-					func() (string, string) {
-						return w.service.Logs().FormatAll(), "已复制全部日志"
-					},
-				)
-
-				kit.Button("清空",
-					kit.WithVariant(kit.ButtonSecondary),
-					kit.WithSize(kit.SizeSM),
-					kit.WithIcon(kit.IconTrash),
-					kit.WithKey("btn-clear-logs"),
-					kit.WithDisabled(func() bool { return len(w.logs.Get()) == 0 }),
-					kit.WithOnClick(func() {
-						w.service.Logs().Clear()
-						kit.ToastInfo(c, "日志已清空")
-					}),
-				)
-			},
-		)
-
 		// Compact filter toolbar: level pills + keyword search
 		ui.Row().Style(
 			style.Width(style.Fill),
-			style.PaddingTop(14),
+			style.PaddingTop(18),
 			style.PaddingX(24),
 			style.PaddingBottom(12),
 			style.Align(style.Center),
@@ -128,104 +90,153 @@ func (w *workspace) renderLogsPage() {
 			style.PaddingX(24),
 			style.PaddingBottom(20),
 		).Children(func() {
-			ui.Box().Style(
+			ui.Column().Style(
 				style.Width(style.Fill),
 				style.Height(style.Fill),
 				style.Radius(12),
 				style.Background(kit.Tokens.SubCardBg),
 				style.BorderWidth(1),
 				style.BorderColor(kit.Tokens.Border),
+				style.Padding(0),
+				style.Gap(0),
 				style.Overflow(style.Clip),
 			).Children(func() {
-				ui.Show(func() bool { return len(w.logs.Get()) == 0 }, func() {
-					kit.EmptyState(
-						kit.IconTerminal,
-						"暂无运行日志",
-						"接入点登录、健康检查、代理与 TUN 事件将实时显示在这里。",
-						nil,
-					)
-				})
+				ui.Row().Style(
+					style.Width(style.Fill),
+					style.Padding(8, 12),
+					style.Align(style.Center),
+					style.Justify(style.SpaceBetween),
+					style.Gap(10),
+					style.Wrap(true),
+					style.NoShrink(true),
+				).Children(func() {
+					kit.Badge(func() string {
+						total := len(w.logs.Get())
+						shown := len(filteredLogs.Get())
+						if w.logsLevel.Get() == "" && strings.TrimSpace(w.logsSearch.Get()) == "" {
+							return fmt.Sprintf("%d 条", total)
+						}
+						return fmt.Sprintf("%d / %d 条", shown, total)
+					}, kit.ToneAccent, style.FontFeatures("tnum"))
 
-				ui.Show(func() bool { return len(w.logs.Get()) > 0 && len(filteredLogs.Get()) == 0 }, func() {
-					kit.EmptyState(
-						kit.IconSearch,
-						"没有匹配的日志",
-						"尝试调整日志级别或清空关键字筛选。",
-						func() {
-							kit.Button("清除筛选",
-								kit.WithVariant(kit.ButtonSecondary),
-								kit.WithKey("btn-clear-logs-filter"),
-								kit.WithOnClick(func() {
-									w.logsLevel.Set("")
-									w.logsSearch.Set("")
-								}),
-							)
-						},
-					)
-				})
+					ui.Row().Style(style.Align(style.Center), style.Gap(8), style.NoShrink(true)).Children(func() {
+						kit.Switch(w.autoScrollLogs, "自动滚动", kit.WithKey("switch-auto-scroll"))
 
-				ui.Show(func() bool { return len(filteredLogs.Get()) > 0 }, func() {
-					logList := ui.List(filteredLogs, func(e app.LogEntry) uint64 { return e.ID }, func(e app.LogEntry, _ ui.ListRow) {
-						fg, bg := logLevelColors(e.Level)
-						ui.Row().Style(
-							style.Width(style.Fill),
-							style.Align(style.Start),
-							style.Gap(10),
-							style.Padding(5, 8),
-							style.Radius(7),
-							style.Hover(style.Background(kit.Tokens.SubCardHover)),
-						).Children(func() {
-							ui.Text(e.Time.Format("15:04:05")).Style(
-								style.FontSize(12),
-								style.FontFeatures("tnum"),
-								style.TextColor(kit.Tokens.TextMuted),
-								style.PaddingTop(3),
-								style.NoShrink(true),
-							)
-							ui.Box().Style(
-								style.MinWidth(52),
-								style.Height(22),
-								style.Padding(0, 8),
-								style.Radius(6),
-								style.Align(style.Center),
-								style.Justify(style.Center),
-								style.Background(bg),
-								style.BorderWidth(1),
-								style.BorderColor(fg.Alpha(0.22)),
-								style.NoShrink(true),
+						renderCopyButton(
+							"btn-copy-logs",
+							"复制全部",
+							func() bool { return len(w.logs.Get()) == 0 },
+							func() (string, string) {
+								return w.service.Logs().FormatAll(), "已复制全部日志"
+							},
+						)
+
+						kit.Button("清空",
+							kit.WithVariant(kit.ButtonSecondary),
+							kit.WithSize(kit.SizeSM),
+							kit.WithIcon(kit.IconTrash),
+							kit.WithKey("btn-clear-logs"),
+							kit.WithDisabled(func() bool { return len(w.logs.Get()) == 0 }),
+							kit.WithOnClick(func() {
+								w.service.Logs().Clear()
+								kit.ToastInfo(c, "日志已清空")
+							}),
+						)
+					})
+				})
+				ui.Divider()
+
+				ui.Box().Style(style.Width(style.Fill), style.Grow(1), style.MinHeight(0)).Children(func() {
+					ui.Show(func() bool { return len(w.logs.Get()) == 0 }, func() {
+						kit.EmptyState(
+							kit.IconTerminal,
+							"暂无运行日志",
+							"接入点登录、健康检查、代理与 TUN 事件将实时显示在这里。",
+							nil,
+						)
+					})
+
+					ui.Show(func() bool { return len(w.logs.Get()) > 0 && len(filteredLogs.Get()) == 0 }, func() {
+						kit.EmptyState(
+							kit.IconSearch,
+							"没有匹配的日志",
+							"尝试调整日志级别或清空关键字筛选。",
+							func() {
+								kit.Button("清除筛选",
+									kit.WithVariant(kit.ButtonSecondary),
+									kit.WithKey("btn-clear-logs-filter"),
+									kit.WithOnClick(func() {
+										w.logsLevel.Set("")
+										w.logsSearch.Set("")
+									}),
+								)
+							},
+						)
+					})
+
+					ui.Show(func() bool { return len(filteredLogs.Get()) > 0 }, func() {
+						logList := ui.List(filteredLogs, func(e app.LogEntry) uint64 { return e.ID }, func(e app.LogEntry, _ ui.ListRow) {
+							fg, bg := logLevelColors(e.Level)
+							ui.Row().Style(
+								style.Width(style.Fill),
+								style.Align(style.Start),
+								style.Gap(10),
+								style.Padding(5, 8),
+								style.Radius(7),
+								style.Hover(style.Background(kit.Tokens.SubCardHover)),
 							).Children(func() {
-								ui.Text(string(e.Level)).Style(
-									style.FontSize(11),
-									style.FontWeight(style.Semibold),
-									style.TextColor(fg),
-									style.SingleLine(true),
+								ui.Text(e.Time.Format("15:04:05")).Style(
+									style.FontSize(12),
+									style.FontFeatures("tnum"),
+									style.TextColor(kit.Tokens.TextMuted),
+									style.PaddingTop(3),
+									style.NoShrink(true),
+								)
+								ui.Box().Style(
+									style.MinWidth(52),
+									style.Height(22),
+									style.Padding(0, 8),
+									style.Radius(6),
+									style.Align(style.Center),
+									style.Justify(style.Center),
+									style.Background(bg),
+									style.BorderWidth(1),
+									style.BorderColor(fg.Alpha(0.22)),
+									style.NoShrink(true),
+								).Children(func() {
+									ui.Text(string(e.Level)).Style(
+										style.FontSize(11),
+										style.FontWeight(style.Semibold),
+										style.TextColor(fg),
+										style.SingleLine(true),
+									)
+								})
+								ui.Text(e.Message).Style(
+									style.FontSize(12.5),
+									style.TextColor(kit.Tokens.TextPrimary),
+									style.PaddingTop(2),
+									style.Grow(1),
+									style.MinWidth(0),
 								)
 							})
-							ui.Text(e.Message).Style(
-								style.FontSize(12.5),
-								style.TextColor(kit.Tokens.TextPrimary),
-								style.PaddingTop(2),
-								style.Grow(1),
-								style.MinWidth(0),
-							)
-						})
-					}).
-						EstimatedRowHeight(32).
-						FollowEnd().
-						Style(style.Width(style.Fill), style.Height(style.Fill), style.Padding(10)).
-						RowStyle(style.Radius(7))
+						}).
+							EstimatedRowHeight(32).
+							FollowEnd().
+							Style(style.Width(style.Fill), style.Height(style.Fill), style.Padding(10)).
+							RowStyle(style.Radius(7))
 
-					ui.Effect(func() {
-						count := len(filteredLogs.Get())
-						scroll := w.autoScrollLogs.Get()
-						if count == 0 {
-							return
-						}
-						if scroll {
-							logList.ScrollToEnd()
-						} else {
-							logList.HoldPlace()
-						}
+						ui.Effect(func() {
+							count := len(filteredLogs.Get())
+							scroll := w.autoScrollLogs.Get()
+							if count == 0 {
+								return
+							}
+							if scroll {
+								logList.ScrollToEnd()
+							} else {
+								logList.HoldPlace()
+							}
+						})
 					})
 				})
 			})

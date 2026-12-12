@@ -4,6 +4,7 @@
 
 - **MyGo 开发与原生适配**：涉及到 MyGo 框架的开发、维护或原生能力适配时，必须使用 `$mygo-maintenance` 和 `$mygo-native-modules` 技能。
 - **E2E 与截图验证**：可以使用 MyGo `plugins/automation`（`-tags e2e`）实现自动化测试与真实窗口截图验证。
+- **及时提交**：每次完成改动并通过验证后，立即创建清晰的 git commit。
 
 ## 构建、检查与 E2E 自动化
 

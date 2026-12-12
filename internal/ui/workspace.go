@@ -588,7 +588,7 @@ func (w *workspace) render() {
 					style.Padding(0),
 					style.Gap(0),
 					style.Overflow(style.Clip),
-				)
+				).Key("main-card").Label("main-card")
 			})
 		})
 
@@ -606,23 +606,6 @@ type filterOption struct {
 	id    string
 	label string
 	key   string
-}
-
-func (w *workspace) pageHeader(left, right func()) {
-	ui.Row().Key("page-header").Label("page-header").DragWindow().Style(
-		style.Width(style.Fill),
-		style.Height(56),
-		style.Padding(0, 24),
-		style.Align(style.Center),
-		style.Gap(12),
-		style.NoShrink(true),
-	).Children(func() {
-		ui.Row().Style(style.Grow(1), style.MinWidth(0), style.Align(style.Center), style.Gap(10)).Children(left)
-		if right != nil {
-			ui.Row().Style(style.Align(style.Center), style.Gap(8), style.NoShrink(true)).Children(right)
-		}
-	})
-	ui.Divider()
 }
 
 func renderFilterPills(selected *ui.Signal[string], options []filterOption) {

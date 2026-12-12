@@ -572,14 +572,27 @@ func TestSettingsPageSOCKSManagerAndAbout(t *testing.T) {
 	}
 	tt.Frame()
 
-	// Edit SOCKS port
+	if tt.HasText("保存设置") || tt.HasText("重置") {
+		t.Fatalf("设置页面不应再显示「保存设置」或「重置」按钮：%v", tt.Texts())
+	}
+
+	// Edit SOCKS port -> auto-saves after 350ms debounce without clicking any Save button
 	if err := tt.Click("统一入口端口"); err != nil {
 		t.Fatal(err)
 	}
 	tt.Key(ui.Cmd, ui.KeyA)
 	tt.Type(strconv.Itoa(nextPort))
+	tt.Advance(400 * time.Millisecond)
 
-	// Select routing mode
+	if saved := service.Settings(); saved.SOCKSPort != nextPort {
+		t.Fatalf("编辑统一入口端口后应自动保存：got=%d, want=%d", saved.SOCKSPort, nextPort)
+	}
+	wantAddr := "127.0.0.1:" + strconv.Itoa(nextPort)
+	if socksMgr.Address() != wantAddr {
+		t.Fatalf("SOCKSManager 地址 = %q, want %q", socksMgr.Address(), wantAddr)
+	}
+
+	// Select routing mode -> persists immediately
 	if err := tt.Click("分流模式"); err != nil {
 		t.Fatal(err)
 	}
@@ -587,43 +600,66 @@ func TestSettingsPageSOCKSManagerAndAbout(t *testing.T) {
 	if err := tt.Click("按应用分流（含 SOCKS5 直连）"); err != nil {
 		t.Fatal(err)
 	}
-	tt.Advance(200 * time.Millisecond)
+	tt.Frame()
+	if saved := service.Settings(); saved.RoutingMode != store.RoutingModeBypassDirect {
+		t.Fatalf("切换分流模式后应立即持久化：got=%q, want=%q", saved.RoutingMode, store.RoutingModeBypassDirect)
+	}
 
-	// Quick-fill health check interval preset
+	// Quick-fill health check interval preset -> persists immediately (0ms delay)
 	if err := tt.Click("120秒"); err != nil {
 		t.Fatal(err)
 	}
-	// Toggle auto reconnect OFF
+	if saved := service.Settings(); saved.HealthCheckIntervalSeconds != 120 {
+		t.Fatalf("点击 120秒 预设后应立即持久化：got=%d, want=120", saved.HealthCheckIntervalSeconds)
+	}
+
+	// Toggle auto reconnect OFF -> persists immediately
 	if err := tt.Click("连接断开时自动重连"); err != nil {
 		t.Fatal(err)
 	}
-	tt.Advance(200 * time.Millisecond)
-	if !tt.HasText("未保存更改") || !tt.HasText("重置") {
-		t.Fatalf("修改设置后应显示「未保存更改」与「重置」按钮：%v", tt.Texts())
+	tt.Frame()
+	if saved := service.Settings(); saved.IsAutoReconnect() {
+		t.Fatalf("关闭自动重连后应立即持久化：%+v", saved)
 	}
 
-	if err := tt.Click("保存设置"); err != nil {
+	// Invalid port shows inline error without clobbering previously saved valid port
+	if err := tt.Click("统一入口端口"); err != nil {
 		t.Fatal(err)
 	}
-	tt.Advance(60 * time.Millisecond)
+	tt.Key(ui.Cmd, ui.KeyA)
+	tt.Type("99999")
+	tt.Advance(400 * time.Millisecond)
+	if !tt.HasText("统一入口端口必须是 1 到 65535 之间的整数") {
+		t.Fatalf("无效端口应显示行内校验错误：%v", tt.Texts())
+	}
+	if saved := service.Settings(); saved.SOCKSPort != nextPort {
+		t.Fatalf("无效端口不应覆盖已保存端口：got=%d, want=%d", saved.SOCKSPort, nextPort)
+	}
 
-	if !tt.HasText("设置已保存") {
-		t.Fatalf("未显示设置保存 toast：%v", tt.Texts())
+	// Toggling discrete setting while port is invalid still saves the valid toggle
+	if err := tt.Click("连接断开时自动重连"); err != nil {
+		t.Fatal(err)
 	}
-	if tt.HasText("未保存更改") {
-		t.Fatalf("保存设置后不应再显示「未保存更改」：%v", tt.Texts())
+	tt.Frame()
+	if saved := service.Settings(); !saved.IsAutoReconnect() || saved.SOCKSPort != nextPort {
+		t.Fatalf("端口无效时切换自动重连应独立持久化且保留原端口：%+v", saved)
 	}
-	saved := service.Settings()
-	if saved.SOCKSPort != nextPort || saved.RoutingMode != store.RoutingModeBypassDirect || saved.HealthCheckIntervalSeconds != 120 || saved.IsAutoReconnect() {
-		t.Fatalf("保存的设置不正确：%+v", saved)
+
+	// Restore valid port and clear inline error
+	if err := tt.Click("统一入口端口"); err != nil {
+		t.Fatal(err)
 	}
-	wantAddr := "127.0.0.1:" + strconv.Itoa(nextPort)
+	tt.Key(ui.Cmd, ui.KeyA)
+	tt.Type(strconv.Itoa(nextPort))
+	tt.Advance(400 * time.Millisecond)
+	if tt.HasText("统一入口端口必须是 1 到 65535 之间的整数") {
+		t.Fatalf("恢复有效端口后应清除行内错误：%v", tt.Texts())
+	}
 	if socksMgr.Address() != wantAddr {
 		t.Fatalf("SOCKSManager 地址 = %q, want %q", socksMgr.Address(), wantAddr)
 	}
 
-	// Let toast auto-dismiss and scroll down to About card, test Export Config JSON, then open repo URL
-	tt.Advance(4500 * time.Millisecond)
+	// Scroll down to About card, test Export Config JSON, then open repo URL
 	tt.Scroll(ui.Point{X: 600, Y: 400}, 0, 500)
 	tt.Frame()
 	if err := tt.Click("导出配置"); err != nil {
@@ -640,13 +676,24 @@ func TestSettingsPageSOCKSManagerAndAbout(t *testing.T) {
 		t.Fatalf("未打开开源仓库链接：%v", tt.OpenedURLs())
 	}
 
-	// Switch to Home and confirm dynamic SOCKS5 address updated
+	// Editing health interval and leaving page immediately (<350ms) flushes valid edit on cleanup
+	if err := tt.Click("健康检查间隔（秒）"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Key(ui.Cmd, ui.KeyA)
+	tt.Type("180")
+	tt.Advance(50 * time.Millisecond)
+
+	// Switch to Home and confirm dynamic SOCKS5 address updated AND pending healthInterval flushed on leave
 	if err := tt.Click("首页"); err != nil {
 		t.Fatal(err)
 	}
 	tt.Frame()
 	if !tt.HasText("socks5://" + wantAddr) {
 		t.Fatalf("首页统一入口地址未随设置更新：%v", tt.Texts())
+	}
+	if saved := service.Settings(); saved.HealthCheckIntervalSeconds != 180 {
+		t.Fatalf("离开设置页时未刷新待提交的有效健康检查间隔：got=%d, want=180", saved.HealthCheckIntervalSeconds)
 	}
 
 	assertCleanUI(t, tt)
@@ -1299,11 +1346,42 @@ func TestOverridePageAndRouteTester(t *testing.T) {
 }
 
 func TestPageHeadersAligned(t *testing.T) {
-	service, err := app.Open(filepath.Join(t.TempDir(), "config.json"), nil, nil)
+	service, err := app.Open(filepath.Join(t.TempDir(), "config.json"), nil, func(_ context.Context, _ atrust.Settings, _ func(context.Context, atrust.Challenge) (atrust.Answer, error)) (app.Session, error) {
+		return &fakeSession{
+			resources: []routing.Resource{
+				{
+					AppID:     "app-oa",
+					AppName:   "OA 审批系统",
+					Domain:    "oa.example.com",
+					FirstPort: 443,
+					LastPort:  443,
+					Protocol:  "tcp",
+				},
+			},
+		}, nil
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer service.Close()
+
+	_ = service.SaveProfile(store.Profile{
+		ID:       "p-office",
+		Name:     "办公网",
+		Gateway:  "office.example.com",
+		Method:   "auth/psw",
+		Username: "u1",
+	})
+	if err := service.Connect("p-office", "pw"); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if st := service.State(); len(st.Profiles) > 0 && st.Profiles[0].Status == app.Online {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 
 	tt := ui.NewTester(workspace.View(service, network.DefaultSOCKSAddress, workspace.NetworkOptions{}), 1080, 700)
 	defer tt.Close()
@@ -1314,103 +1392,96 @@ func TestPageHeadersAligned(t *testing.T) {
 		if !ok || sb.Y != wantSidebarY {
 			t.Fatalf("%s 下 sidebar.Y = %v (ok=%v), want %.1f", mode, sb.Y, ok, wantSidebarY)
 		}
-		logoImg, ok := tt.Find("sidebar-logo-image")
-		if !ok {
-			t.Fatalf("%s 下未找到 sidebar-logo-image", mode)
+		mainCard, ok := tt.Find("main-card")
+		if !ok || mainCard.Y != wantSidebarY {
+			t.Fatalf("%s 下 main-card.Y = %v (ok=%v), want %.1f", mode, mainCard.Y, ok, wantSidebarY)
 		}
-		header, ok := tt.Find("page-header")
-		wantHeaderY := wantSidebarY + 1
-		if !ok || header.Y != wantHeaderY || header.H != 56 {
-			t.Fatalf("%s 下 page-header = %+v (ok=%v), want Y=%.1f H=56", mode, header, ok, wantHeaderY)
+		if _, hasHeader := tt.Find("page-header"); hasHeader {
+			t.Fatalf("%s 下不应再存在 page-header", mode)
 		}
-		logoCenterY := logoImg.Y + logoImg.H/2
-		headerCenterY := header.Y + header.H/2
-		if math.Abs(float64(logoCenterY-headerCenterY)) > 1.0 {
-			t.Fatalf("%s 下 sidebar-logo-image 垂直中心 (%.2f) 与 page-header 垂直中心 (%.2f) 未对齐 (diff=%.2f > 1.0)",
-				mode, logoCenterY, headerCenterY, math.Abs(float64(logoCenterY-headerCenterY)))
+		if _, hasTitle := tt.Find("page-title"); hasTitle {
+			t.Fatalf("%s 下不应再存在 page-title", mode)
 		}
-		t.Logf("%s: sidebar=%+v sidebar-logo-image=%+v (centerY=%.2f) page-header=%+v (centerY=%.2f)",
-			mode, sb, logoImg, logoCenterY, header, headerCenterY)
+		t.Logf("%s: sidebar=%+v main-card=%+v", mode, sb, mainCard)
 	}
 
 	// 1. Fullscreen / default headless TitleBar{} (Height=0): titlebar collapses cleanly to 12px outer margin.
 	assertAlignedMode("Fullscreen(initial)", 12)
-	if !tt.DragRegionAt(ui.Point{X: 500, Y: 6}) || !tt.DragRegionAt(ui.Point{X: 500, Y: 40}) {
-		t.Fatal("全屏顶部边距与页眉空白区域应支持拖拽窗口")
+	if !tt.DragRegionAt(ui.Point{X: 500, Y: 6}) || !tt.DragRegionAt(ui.Point{X: 100, Y: 38}) {
+		t.Fatal("全屏顶部边距与侧边栏品牌区应支持拖拽窗口")
 	}
 
 	// 2. Windowed Windows TitleBarHeight=32 inset titlebar (Right=138 for caption buttons).
 	tt.SetTitleBar(ui.TitleBar{Height: 32, Right: 138, Bottom: 32})
 	tt.Frame()
 	assertAlignedMode("Windowed-Windows(32px)", 32)
-	if !tt.DragRegionAt(ui.Point{X: 500, Y: 16}) || !tt.DragRegionAt(ui.Point{X: 500, Y: 60}) {
-		t.Fatal("Windows 32px 标题栏条带及卡片页眉空白拖拽区域未生效")
+	if !tt.DragRegionAt(ui.Point{X: 500, Y: 16}) || !tt.DragRegionAt(ui.Point{X: 100, Y: 58}) {
+		t.Fatal("Windows 32px 标题栏条带及侧边栏品牌拖拽区域未生效")
 	}
 
 	pages := []struct {
 		nav      string
-		title    string
-		rightBtn string
+		controls []string
 	}{
-		{nav: "首页", title: "首页", rightBtn: "添加接入点"},
-		{nav: "应用", title: "应用"},
-		{nav: "覆写", title: "覆写", rightBtn: "复制覆写"},
-		{nav: "日志", title: "日志", rightBtn: "清空"},
-		{nav: "设置", title: "设置", rightBtn: "保存设置"},
+		{nav: "首页", controls: []string{"添加接入点"}},
+		{nav: "应用", controls: []string{"全部启用", "全部停用"}},
+		{nav: "覆写", controls: []string{"复制覆写"}},
+		{nav: "日志", controls: []string{"清空"}},
+		{nav: "设置", controls: []string{"监听地址", "统一入口端口"}},
 	}
 
-	var want ui.Rect
-	for i, pg := range pages {
-		if i > 0 {
+	verifyPagesAt := func(w, h float32) {
+		t.Helper()
+		for _, pg := range pages {
 			if err := tt.Click(pg.nav); err != nil {
-				t.Fatalf("切换到 %s 失败: %v", pg.nav, err)
+				t.Fatalf("%.0fx%.0f 切换到 %s 失败: %v", w, h, pg.nav, err)
 			}
 			tt.Frame()
-		}
-		info, ok := tt.AccessByRole(ui.RoleText, pg.title)
-		if !ok {
-			t.Fatalf("页面 %s 未找到标题 %q", pg.nav, pg.title)
-		}
-		got := info.Bounds
-		if i == 0 {
-			want = got
-		} else if math.Abs(float64(got.X-want.X)) > 0.5 || math.Abs(float64(got.Y-want.Y)) > 0.5 || math.Abs(float64(got.H-want.H)) > 0.5 {
-			t.Fatalf("页面 %s 标题位置与首页不齐: got=%+v want=(X=%.1f Y=%.1f H=%.1f)", pg.nav, got, want.X, want.Y, want.H)
-		}
-		t.Logf("page %s title bounds: X=%.1f Y=%.1f W=%.1f H=%.1f", pg.nav, got.X, got.Y, got.W, got.H)
-
-		if pg.rightBtn != "" {
-			btnRect, ok := tt.Find(pg.rightBtn)
-			if !ok {
-				t.Fatalf("页面 %s 未找到页眉按钮 %q", pg.nav, pg.rightBtn)
+			if _, hasHeader := tt.Find("page-header"); hasHeader {
+				t.Fatalf("%.0fx%.0f 页面 %s 不应存在 page-header", w, h, pg.nav)
 			}
-			if btnRect.Y < 32 {
-				t.Fatalf("1080x700 下页面 %s 按钮 %q 顶边 %.1f 侵入 Windows 32px 标题栏控件区", pg.nav, pg.rightBtn, btnRect.Y)
+			if _, hasTitle := tt.Find("page-title"); hasTitle {
+				t.Fatalf("%.0fx%.0f 页面 %s 不应存在 page-title", w, h, pg.nav)
+			}
+			mainCard, ok := tt.Find("main-card")
+			if !ok {
+				t.Fatalf("%.0fx%.0f 页面 %s 未找到 main-card", w, h, pg.nav)
+			}
+			checkCtrl := func(ctrl string) {
+				t.Helper()
+				r, ok := tt.Find(ctrl)
+				if !ok || r.W <= 0 || r.H <= 0 {
+					t.Fatalf("%.0fx%.0f 页面 %s 未找到或隐藏了控件 %q: ok=%v rect=%+v", w, h, pg.nav, ctrl, ok, r)
+				}
+				if r.Y < 32 {
+					t.Fatalf("%.0fx%.0f 页面 %s 控件 %q 顶边 %.1f 侵入 Windows 32px 标题栏控件区", w, h, pg.nav, ctrl, r.Y)
+				}
+				if r.X < mainCard.X || r.Y < mainCard.Y || r.X+r.W > mainCard.X+mainCard.W || r.Y+r.H > mainCard.Y+mainCard.H {
+					t.Fatalf("%.0fx%.0f 页面 %s 控件 %q 越出 main-card (%+v): rect=%+v", w, h, pg.nav, ctrl, mainCard, r)
+				}
+				t.Logf("%.0fx%.0f page %s control %q bounds=(%.1f, %.1f, %.1fx%.1f)",
+					w, h, pg.nav, ctrl, r.X, r.Y, r.W, r.H)
+			}
+			for _, ctrl := range pg.controls {
+				checkCtrl(ctrl)
+			}
+			if pg.nav == "设置" {
+				if r, ok := tt.Find("导出配置"); !ok || r.Y+r.H > mainCard.Y+mainCard.H {
+					tt.Scroll(ui.Point{X: mainCard.X + mainCard.W/2, Y: mainCard.Y + mainCard.H/2}, 0, 500)
+					tt.Frame()
+				}
+				checkCtrl("导出配置")
 			}
 		}
 	}
 
-	// Verify minimum window width 840x560 keeps all header right buttons below 32px Windows strip and inside FloatingMainCard.
+	verifyPagesAt(1080, 700)
+
+	// Verify minimum window width 840x560 keeps all relocated controls below 32px Windows strip and inside FloatingMainCard.
 	tt.Resize(840, 560)
-	for _, pg := range pages {
-		if err := tt.Click(pg.nav); err != nil {
-			t.Fatalf("840x560 切换到 %s 失败: %v", pg.nav, err)
-		}
-		tt.Frame()
-		if pg.rightBtn != "" {
-			btnRect, ok := tt.Find(pg.rightBtn)
-			if !ok {
-				t.Fatalf("840x560 下页面 %s 未找到页眉按钮 %q", pg.nav, pg.rightBtn)
-			}
-			if btnRect.Y < 32 || btnRect.X+btnRect.W > 840-12 {
-				t.Fatalf("840x560 下页面 %s 按钮 %q 越界: rect=%+v", pg.nav, pg.rightBtn, btnRect)
-			}
-			t.Logf("840x560 page %s rightBtn %q bounds=(%.1f, %.1f, %.1fx%.1f)",
-				pg.nav, pg.rightBtn, btnRect.X, btnRect.Y, btnRect.W, btnRect.H)
-		}
-	}
+	verifyPagesAt(840, 560)
 
-	// 3. Windowed macOS traffic lights (Height=32, Left=68, Bottom=22): slim 32px bar across full width, aligned at Y=32/33.
+	// 3. Windowed macOS traffic lights (Height=32, Left=68, Bottom=22): slim 32px bar across full width, aligned at Y=32.
 	tt.Resize(1080, 700)
 	tt.SetTitleBar(ui.TitleBar{Height: 32, Left: 68, Bottom: 22})
 	tt.Frame()
@@ -1420,7 +1491,7 @@ func TestPageHeadersAligned(t *testing.T) {
 	}
 	tt.Frame()
 	if addBtn, ok := tt.Find("添加接入点"); !ok || math.Abs(float64((addBtn.X+addBtn.W)-(1080-12-1-24))) > 1 {
-		t.Fatalf("macOS TitleBar 下页眉按钮右侧应与卡片内边距对齐 (1043): ok=%v rect=%+v", ok, addBtn)
+		t.Fatalf("macOS TitleBar 下添加接入点按钮右侧应与卡片内边距对齐 (1043): ok=%v rect=%+v", ok, addBtn)
 	}
 
 	// 4. Transition back to Fullscreen (TitleBar{} zero): collapses cleanly from 32px to 12px while staying aligned.

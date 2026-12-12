@@ -67,18 +67,18 @@ func (w *workspace) renderSidebar() {
 		style.ZIndex(0),
 		sidebarTransition,
 	).Children(func() {
-		// Brand header: Height(57) aligns horizontally with FloatingMainCard's 1px top border + 56px pageHeader.
+		// Brand header: Height(52) aligns cleanly with the top of FloatingMainCard.
 		// Logo stays motionless while wordmark slides behind content.
 		ui.Row().DragWindow().Style(
 			style.Width(style.Fill),
-			style.Height(57),
+			style.Height(52),
 			style.Align(style.Center),
 			style.Overflow(style.Clip),
 			style.NoShrink(true),
 		).Children(func() {
 			ui.Row().Style(
 				style.Width(188),
-				style.Height(57),
+				style.Height(52),
 				style.Align(style.Center),
 				style.NoShrink(true),
 			).Children(func() {
