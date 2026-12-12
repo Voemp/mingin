@@ -29,28 +29,66 @@ type overrideCodeLine struct {
 	IsComment bool
 }
 
-var choicePillStyle = style.Of(
-	style.Direction(style.Horizontal),
-	style.Align(style.Center),
-	style.Justify(style.Center),
-	style.Height(24),
-	style.Padding(0, 9),
-	style.Radius(999),
-	style.BorderWidth(1),
-	style.BorderColor(kit.Tokens.Border),
-	style.Background(kit.Tokens.ControlBg),
-	style.TextColor(kit.Tokens.TextSecondary),
-	style.FontSize(11.5),
-	style.FontWeight(style.Medium),
-	style.Cursor(style.CursorPointer),
-	style.NoShrink(true),
-	style.Hover(
-		style.Background(kit.Tokens.DangerSoft),
-		style.BorderColor(kit.Tokens.Danger.Alpha(0.35)),
-		style.TextColor(kit.Tokens.Danger),
-	),
-	style.Pressed(style.Scale(0.97)),
-	kit.PressTransition,
+var (
+	choicePillStyle = style.Of(
+		style.Direction(style.Horizontal),
+		style.Align(style.Center),
+		style.Justify(style.Center),
+		style.Height(24),
+		style.Padding(0, 9),
+		style.Radius(999),
+		style.BorderWidth(1),
+		style.BorderColor(kit.Tokens.Border),
+		style.Background(kit.Tokens.ControlBg),
+		style.TextColor(kit.Tokens.TextSecondary),
+		style.FontSize(11.5),
+		style.FontWeight(style.Medium),
+		style.Cursor(style.CursorPointer),
+		style.NoShrink(true),
+		style.Hover(
+			style.Background(kit.Tokens.DangerSoft),
+			style.BorderColor(kit.Tokens.Danger.Alpha(0.35)),
+			style.TextColor(kit.Tokens.Danger),
+		),
+		style.Pressed(style.Scale(0.97)),
+		kit.PressTransition,
+	)
+
+	overrideCheckboxBoxStyle = style.Of(
+		style.Width(16),
+		style.Height(16),
+		style.Radius(4.5),
+		style.Align(style.Center),
+		style.Justify(style.Center),
+		style.NoShrink(true),
+		style.Background(kit.Tokens.ControlBg),
+		style.BorderWidth(1.5),
+		style.BorderColor(kit.Tokens.BorderStrong),
+		style.GroupHover(style.BorderColor(kit.Tokens.Accent)),
+		kit.PressTransition,
+	)
+
+	overrideCheckboxCheckedStyle = style.Of(
+		style.Background(kit.Tokens.Accent),
+		style.BorderColor(kit.Tokens.Accent),
+		style.GroupHover(style.BorderColor(kit.Tokens.AccentHover)),
+	)
+
+	overrideFieldLabelStyle = style.Of(
+		style.FontSize(12),
+		style.FontWeight(style.Medium),
+		style.TextColor(kit.Tokens.TextSecondary),
+		style.SingleLine(true),
+		style.NoWrap(true),
+	)
+
+	overrideOptionGroupLabelStyle = style.Of(
+		style.FontSize(11.5),
+		style.FontWeight(style.Medium),
+		style.TextColor(kit.Tokens.TextMuted),
+		style.SingleLine(true),
+		style.NoShrink(true),
+	)
 )
 
 func (w *workspace) renderOverridePage() {
@@ -145,11 +183,18 @@ func (w *workspace) renderOverridePage() {
 		w.overrideTestResult.Set(&res)
 	}
 
+	isRuleSet := func() bool {
+		return w.overrideFormat.Get() == string(routing.OverrideRuleSet)
+	}
+	socksReady := func() bool {
+		return w.socksEnabled.Get() && w.socksErr.Get() == "" && w.socksAddr.Get() != ""
+	}
+
 	ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.Gap(0)).Children(func() {
-		// Compact controls area.
+		// Header + Unified Configuration Card.
 		ui.Column().Style(
 			style.Width(style.Fill),
-			style.PaddingTop(18),
+			style.PaddingTop(16),
 			style.PaddingX(24),
 			style.PaddingBottom(10),
 			style.Gap(10),
@@ -205,44 +250,177 @@ func (w *workspace) renderOverridePage() {
 				})
 			})
 
-			ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(8), style.Wrap(true)).Children(func() {
-				kit.SelectDynamic(w.overrideScopeLabel, func() []string {
-					st := w.state.Get()
-					opts := make([]string, 0, 1+len(st.Profiles))
-					opts = append(opts, overrideScopeAllLabel)
-					for _, p := range st.Profiles {
-						opts = append(opts, p.Name)
-					}
-					return opts
-				},
-					kit.WithSelectSize(kit.SizeMD),
-					kit.WithSelectWidth(168),
-					kit.WithKey("select-override-scope"),
-					kit.WithAriaLabel("接入点范围"),
-				)
+			kit.Card(func() {
+				// Contextual guide line + local SOCKS5 target indicator.
+				ui.Row().Style(
+					style.Width(style.Fill),
+					style.Align(style.Center),
+					style.Justify(style.SpaceBetween),
+					style.Gap(10),
+					style.MinHeight(22),
+					style.Wrap(true),
+				).Children(func() {
+					ui.Row().Style(
+						style.Grow(1),
+						style.MinWidth(200),
+						style.Align(style.Center),
+						style.Gap(6),
+					).Children(func() {
+						kit.Icon(kit.IconInfo, 14, kit.Tokens.AccentFg)
+						ui.Text(func() string {
+							return overrideGuideText(w.overrideFormat.Get())
+						}).Style(
+							style.FontSize(12),
+							style.TextColor(kit.Tokens.TextSecondary),
+							style.Grow(1),
+							style.MinWidth(0),
+							style.MaxLines(2),
+						)
+					})
 
-				ui.Box().Style(style.Width(136), style.NoShrink(true)).Children(func() {
-					kit.TextField(w.overrideProxyName,
-						kit.WithPlaceholder("代理名 (nelan)"),
-						kit.WithKey("input-override-proxy-name"),
-						kit.WithAriaLabel("代理节点名称"),
-						kit.WithInputSize(kit.SizeMD),
-						kit.WithFullWidth(),
-					)
+					ui.Show(func() bool { return !isRuleSet() }, func() {
+						ui.Row().BaseStyle(
+							style.Direction(style.Horizontal),
+							style.Align(style.Center),
+							style.Justify(style.Center),
+							style.Height(22),
+							style.Padding(0, 8),
+							style.Radius(6),
+							style.BorderWidth(1),
+							style.NoShrink(true),
+						).Style(
+							style.Dynamic(func() style.Attr {
+								if socksReady() {
+									return style.Of(
+										style.Background(kit.Tokens.ControlBg),
+										style.BorderColor(kit.Tokens.Border),
+										style.TextColor(kit.Tokens.TextSecondary),
+									)
+								}
+								return style.Of(
+									style.Background(kit.Tokens.WarningSoft),
+									style.BorderColor(style.Transparent),
+									style.TextColor(kit.Tokens.Warning),
+								)
+							}),
+						).Key("override-socks-target").Children(func() {
+							ui.Text(func() string {
+								if socksReady() {
+									return "socks5://" + w.socksAddr.Get()
+								}
+								return "SOCKS5 未启用"
+							}).Style(
+								style.Font("monospace"),
+								style.FontSize(11),
+								style.FontWeight(style.Medium),
+								style.FontFeatures("tnum"),
+								style.SingleLine(true),
+								style.NoWrap(true),
+								style.PaddingBottom(1),
+							)
+						})
+					})
 				})
 
-				renderOverrideTogglePill(w.overrideNoResolve, "no-resolve", "toggle-override-no-resolve")
-				renderOverrideTogglePill(w.overrideComments, "分组注释", "toggle-override-comments")
-				renderOverrideTogglePill(w.overrideOnlyEnabled, "仅已启用", "toggle-override-enabled")
-				renderOverrideTogglePill(w.overrideOnlyOnline, "仅在线", "toggle-override-online")
-			})
+				// Structured 2-column labeled inputs.
+				ui.Row().Style(
+					style.Width(style.Fill),
+					style.Align(style.Start),
+					style.Gap(12),
+					style.Wrap(true),
+				).Children(func() {
+					ui.Column().Style(
+						style.Grow(1),
+						style.Basis(0),
+						style.MinWidth(180),
+						style.Gap(5),
+						style.Reverse(true),
+					).Children(func() {
+						kit.SelectDynamic(w.overrideScopeLabel, func() []string {
+							st := w.state.Get()
+							opts := make([]string, 0, 1+len(st.Profiles))
+							opts = append(opts, overrideScopeAllLabel)
+							for _, p := range st.Profiles {
+								opts = append(opts, p.Name)
+							}
+							return opts
+						},
+							kit.WithSelectSize(kit.SizeMD),
+							kit.WithFullWidth(),
+							kit.WithKey("select-override-scope"),
+							kit.WithAriaLabel("接入点范围"),
+						)
+						ui.Row().Style(style.Height(18), style.Align(style.Center)).Children(func() {
+							ui.Text("接入点范围").Style(overrideFieldLabelStyle)
+						})
+					})
+
+					ui.Column().Style(
+						style.Grow(1),
+						style.Basis(0),
+						style.MinWidth(180),
+						style.Gap(5),
+						style.Reverse(true),
+					).Children(func() {
+						kit.TextField(w.overrideProxyName,
+							kit.WithPlaceholder("默认 nelan"),
+							kit.WithKey("input-override-proxy-name"),
+							kit.WithAriaLabel("代理节点名称"),
+							kit.WithInputSize(kit.SizeMD),
+							kit.WithFullWidth(),
+							kit.WithDisabled(isRuleSet),
+							kit.WithStyle(style.Disabled(style.Cursor(style.CursorDefault))),
+						)
+						ui.Row().Style(style.Height(18), style.Align(style.Center), style.Gap(4)).Children(func() {
+							ui.Text("代理节点名称").Style(overrideFieldLabelStyle)
+							ui.Show(isRuleSet, func() {
+								ui.Text("（规则集不使用）").Style(
+									style.FontSize(11.5),
+									style.TextColor(kit.Tokens.TextMuted),
+									style.SingleLine(true),
+									style.NoWrap(true),
+								)
+							})
+						})
+					})
+				})
+
+				ui.Divider()
+
+				// Grouped options bar.
+				ui.Row().Style(
+					style.Width(style.Fill),
+					style.Align(style.Center),
+					style.Gap(16),
+					style.Wrap(true),
+				).Children(func() {
+					ui.Row().Style(style.Align(style.Center), style.Gap(12), style.NoShrink(true)).Children(func() {
+						ui.Text("规则筛选").Style(overrideOptionGroupLabelStyle)
+						renderOverrideCheckbox(w.overrideOnlyEnabled, "仅已启用", "toggle-override-enabled")
+						renderOverrideCheckbox(w.overrideOnlyOnline, "仅在线", "toggle-override-online")
+					})
+
+					ui.Box().Style(
+						style.Width(1),
+						style.Height(14),
+						style.Background(kit.Tokens.Border),
+						style.NoShrink(true),
+					)
+
+					ui.Row().Style(style.Align(style.Center), style.Gap(12), style.NoShrink(true)).Children(func() {
+						ui.Text("输出格式").Style(overrideOptionGroupLabelStyle)
+						renderOverrideCheckbox(w.overrideNoResolve, "no-resolve", "toggle-override-no-resolve")
+						renderOverrideCheckbox(w.overrideComments, "分组注释", "toggle-override-comments")
+					})
+				})
+			}, style.Padding(12, 14), style.Gap(10)).Key("override-config-card").Label("override-config-card")
 		})
 
 		// Live code preview card.
 		ui.Box().Style(
 			style.Width(style.Fill),
 			style.Grow(1),
-			style.MinHeight(180),
+			style.MinHeight(160),
 			style.PaddingX(24),
 			style.PaddingBottom(10),
 		).Children(func() {
@@ -256,7 +434,7 @@ func (w *workspace) renderOverridePage() {
 				style.Padding(0),
 				style.Gap(0),
 				style.Overflow(style.Clip),
-			).Children(func() {
+			).Key("override-preview-card").Label("override-preview-card").Children(func() {
 				ui.Row().Style(
 					style.Width(style.Fill),
 					style.Padding(8, 14),
@@ -307,8 +485,9 @@ func (w *workspace) renderOverridePage() {
 					})
 				}).
 					RowHeight(20).
+					RowStyle(style.Radius(0)).
 					Style(style.Width(style.Fill), style.Grow(1), style.MinHeight(0), style.Padding(6, 0)).
-					RowStyle(style.Radius(0))
+					Key("override-preview-list").Label("覆写代码预览")
 			})
 		})
 
@@ -450,17 +629,67 @@ func (w *workspace) renderOverridePage() {
 	})
 }
 
-func renderOverrideTogglePill(sig *ui.Signal[bool], label, key string) {
-	ui.ButtonBase().
-		Role(ui.RoleCheckBox).
-		Label(label).
-		Key(key).
-		Checked(sig).
-		BaseStyle(filterPillBaseStyle).
-		OnClick(func() { sig.Set(!sig.Peek()) }).
-		Children(func() {
-			ui.Text(label).Style(style.SingleLine(true), style.NoWrap(true))
+func renderOverrideCheckbox(sig *ui.Signal[bool], label, key string) {
+	el := ui.CheckboxBase(sig).BaseStyle(
+		style.Direction(style.Horizontal),
+		style.Align(style.Center),
+		style.Gap(6),
+		style.Cursor(style.CursorPointer),
+		style.NoShrink(true),
+		style.Padding(2, 0),
+		style.Disabled(style.Cursor(style.CursorDefault)),
+	).Group().FocusRing(false)
+
+	if label != "" {
+		el.Label(label)
+	}
+	if key != "" {
+		el.Key(key)
+	}
+
+	el.Children(func() {
+		box := ui.Box().BaseStyle(overrideCheckboxBoxStyle).Style(
+			style.When(sig, overrideCheckboxCheckedStyle),
+		)
+		focusVis := false
+		box.DrawOver(func(p *ui.Painter, r ui.Rect) {
+			if focusVis {
+				p.FocusRing(r, 4.5)
+			}
 		})
+		ui.Effect(func() {
+			focusVis = el.FocusVisible()
+			box.Repaint()
+		})
+		box.Children(func() {
+			ui.Show(sig, func() {
+				kit.Icon(kit.IconCheck, 11, kit.Tokens.AccentText).Style(
+					kit.PressTransition,
+					style.Enter(style.Opacity(0), style.Scale(0.85)),
+					style.Exit(style.Opacity(0), style.Scale(0.85)),
+				)
+			})
+		})
+		ui.Text(label).Style(
+			style.FontSize(12.5),
+			style.FontWeight(style.Medium),
+			style.TextColor(kit.Tokens.TextSecondary),
+			style.When(sig, style.TextColor(kit.Tokens.TextPrimary)),
+			style.SingleLine(true),
+			style.NoWrap(true),
+		)
+	})
+}
+
+func overrideGuideText(format string) string {
+	switch routing.OverrideFormat(format) {
+	case routing.OverrideJS:
+		return "在 Clash Verge Rev / Mihomo Party 中新建 JS 覆写脚本并粘贴，自动注入代理节点与规则"
+	case routing.OverrideRuleSet:
+		return "作为 Mihomo Rule-Provider 规则集 payload 使用，仅导出规则列表（不含代理节点）"
+	default:
+		return "粘贴到 Clash Verge Rev / Mihomo 覆写中，自动把命中内网的流量转发到本机 SOCKS5"
+	}
 }
 
 func formatOverrideStatsBadge(res routing.OverrideResult) string {

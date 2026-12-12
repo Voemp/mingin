@@ -2030,6 +2030,14 @@ func TestNonClickableCardsHaveNoHoverWhileHeroGlows(t *testing.T) {
 	tt.Advance(240 * time.Millisecond)
 	assertNoCardHoverEffect("app-card-app-oa")
 
+	// Override: config card and code preview card must have no hover effect.
+	if err := tt.Click("覆写"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	assertNoCardHoverEffect("override-config-card")
+	assertNoCardHoverEffect("override-preview-card")
+
 	// Settings: Open-source thanks card rows must have no hover effect.
 	if err := tt.Click("设置"); err != nil {
 		t.Fatal(err)
@@ -2040,4 +2048,299 @@ func TestNonClickableCardsHaveNoHoverWhileHeroGlows(t *testing.T) {
 	assertNoCardHoverEffect("thanks-card-MyGo")
 
 	assertCleanUI(t, tt)
+}
+
+func TestOverridePageConfigCardAndLayout(t *testing.T) {
+	secrets := newMemSecrets()
+	service, err := app.Open(filepath.Join(t.TempDir(), "config.json"), secrets, func(_ context.Context, settings atrust.Settings, _ func(context.Context, atrust.Challenge) (atrust.Answer, error)) (app.Session, error) {
+		if strings.Contains(settings.Gateway, "office.example.com") {
+			return &fakeSession{
+				resources: []routing.Resource{
+					{
+						AppID:     "app-gitlab",
+						AppName:   "内部 GitLab",
+						Domain:    "gitlab.corp.example.com",
+						FirstPort: 443,
+						LastPort:  443,
+						Protocol:  "tcp",
+					},
+					{
+						AppID:     "app-ssh",
+						AppName:   "跳板机 SSH",
+						Domain:    "ssh.corp.example.com",
+						FirstPort: 22,
+						LastPort:  22,
+						Protocol:  "tcp",
+					},
+					{
+						AppID:     "app-cidr",
+						AppName:   "办公内网网段",
+						First:     netip.MustParseAddr("10.30.0.0"),
+						Last:      netip.MustParseAddr("10.30.0.255"),
+						FirstPort: 443,
+						LastPort:  443,
+						Protocol:  "tcp",
+					},
+				},
+			}, nil
+		}
+		return &fakeSession{
+			resources: []routing.Resource{
+				{
+					AppID:     "app-backup",
+					AppName:   "灾备控制台",
+					Domain:    "backup.corp.example.com",
+					FirstPort: 443,
+					LastPort:  443,
+					Protocol:  "tcp",
+				},
+			},
+		}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+
+	_ = service.SaveProfileWithPassword(store.Profile{
+		ID:       "p-office",
+		Name:     "办公网",
+		Gateway:  "office.example.com",
+		Method:   "auth/psw",
+		Username: "alice",
+		Remember: true,
+	}, "pw1")
+	_ = service.SaveProfileWithPassword(store.Profile{
+		ID:       "p-backup",
+		Name:     "灾备网",
+		Gateway:  "backup.example.com",
+		Method:   "auth/psw",
+		Username: "bob",
+		Remember: true,
+	}, "pw2")
+
+	// Connect both profiles so both have known resources, then disconnect p-backup. Also disable app-ssh.
+	if err := service.Connect("p-office", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.Connect("p-backup", ""); err != nil {
+		t.Fatal(err)
+	}
+	waitOnlineDeadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(waitOnlineDeadline) {
+		st := service.State()
+		if len(st.Profiles) == 2 && st.Profiles[0].Status == app.Online && st.Profiles[1].Status == app.Online {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if err := service.Disconnect("p-backup", false); err != nil {
+		t.Fatal(err)
+	}
+	for time.Now().Before(waitOnlineDeadline) {
+		st := service.State()
+		if len(st.Profiles) == 2 && st.Profiles[1].Status == app.Offline {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if err := service.SetEnabled("p-office", "app-ssh", false); err != nil {
+		t.Fatal(err)
+	}
+
+	tt := ui.NewTester(workspace.View(service, network.DefaultSOCKSAddress, workspace.NetworkOptions{}), 1080, 700)
+	defer tt.Close()
+
+	if err := tt.Click("覆写"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+
+	// 1. YAML mode: guide text, SOCKS5 target badge, labels, aligned 36px controls, and generous code preview.
+	const (
+		yamlGuide    = "粘贴到 Clash Verge Rev / Mihomo 覆写中，自动把命中内网的流量转发到本机 SOCKS5"
+		jsGuide      = "在 Clash Verge Rev / Mihomo Party 中新建 JS 覆写脚本并粘贴，自动注入代理节点与规则"
+		ruleSetGuide = "作为 Mihomo Rule-Provider 规则集 payload 使用，仅导出规则列表（不含代理节点）"
+	)
+	if !tt.HasText(yamlGuide) || !tt.HasText("socks5://127.0.0.1:1080") {
+		t.Fatalf("YAML 模式缺少引导语或 SOCKS5 目标地址：%v", tt.Texts())
+	}
+	for _, wantText := range []string{"接入点范围", "代理节点名称", "规则筛选", "输出格式"} {
+		if !tt.HasText(wantText) {
+			t.Fatalf("覆写控制卡片缺少标签 %q：%v", wantText, tt.Texts())
+		}
+	}
+
+	scopeRect, ok := tt.Find("接入点范围")
+	if !ok || scopeRect.H != 36 {
+		t.Fatalf("接入点范围控件异常：ok=%v rect=%+v", ok, scopeRect)
+	}
+	proxyRect, ok := tt.Find("代理节点名称")
+	if !ok || proxyRect.H != 36 {
+		t.Fatalf("代理节点名称控件异常：ok=%v rect=%+v", ok, proxyRect)
+	}
+	if math.Abs(float64(scopeRect.Y-proxyRect.Y)) > 0.5 {
+		t.Fatalf("接入点范围 (Y=%.1f) 与代理节点名称 (Y=%.1f) 未垂直对齐", scopeRect.Y, proxyRect.Y)
+	}
+
+	previewRect, ok := tt.Find("覆写代码预览")
+	if !ok || previewRect.H < 200 {
+		t.Fatalf("1080x700 下代码预览区高度不足：ok=%v rect=%+v", ok, previewRect)
+	}
+	mainCard, ok := tt.Find("main-card")
+	if !ok {
+		t.Fatal("未找到 main-card")
+	}
+	for _, ctrl := range []string{"override-config-card", "override-preview-card", "路由测试目标", "测试路由"} {
+		r, found := tt.Find(ctrl)
+		if !found || r.W <= 0 || r.H <= 0 {
+			t.Fatalf("1080x700 缺少控件 %q: ok=%v rect=%+v", ctrl, found, r)
+		}
+		if r.X < mainCard.X || r.Y < mainCard.Y || r.X+r.W > mainCard.X+mainCard.W || r.Y+r.H > mainCard.Y+mainCard.H {
+			t.Fatalf("1080x700 控件 %q 越出 main-card (%+v): rect=%+v", ctrl, mainCard, r)
+		}
+	}
+
+	if info, found := tt.AccessByRole(ui.RoleTextField, "代理节点名称"); !found || info.Disabled {
+		t.Fatalf("YAML 模式下代理节点名称应可用：found=%v info=%+v", found, info)
+	}
+
+	// 2. JS mode: guide text updates, SOCKS5 target stays visible, proxy name stays enabled.
+	if err := tt.Click("JS 脚本"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Advance(240 * time.Millisecond)
+	if !tt.HasText(jsGuide) || tt.HasText(yamlGuide) || !tt.HasText("socks5://127.0.0.1:1080") {
+		t.Fatalf("JS 模式引导语或 SOCKS5 目标不正确：%v", tt.Texts())
+	}
+	if info, found := tt.AccessByRole(ui.RoleTextField, "代理节点名称"); !found || info.Disabled {
+		t.Fatalf("JS 模式下代理节点名称应可用：found=%v info=%+v", found, info)
+	}
+
+	// 3. RuleSet mode: guide text updates, SOCKS5 target hidden, proxy name disabled with hint.
+	if err := tt.Click("规则集"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Advance(240 * time.Millisecond)
+	if !tt.HasText(ruleSetGuide) || tt.HasText("socks5://127.0.0.1:1080") || !tt.HasText("（规则集不使用）") {
+		t.Fatalf("规则集模式引导语或禁用提示不正确：%v", tt.Texts())
+	}
+	if info, found := tt.AccessByRole(ui.RoleTextField, "代理节点名称"); !found || !info.Disabled {
+		t.Fatalf("规则集模式下代理节点名称应禁用：found=%v info=%+v", found, info)
+	}
+
+	// Switching back to YAML re-enables proxy name input and restores SOCKS5 badge.
+	if err := tt.Click("YAML 覆写"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Advance(240 * time.Millisecond)
+	if info, found := tt.AccessByRole(ui.RoleTextField, "代理节点名称"); !found || info.Disabled {
+		t.Fatalf("切回 YAML 模式后代理节点名称应恢复可用：found=%v info=%+v", found, info)
+	}
+	if tt.HasText("（规则集不使用）") || !tt.HasText("socks5://127.0.0.1:1080") {
+		t.Fatalf("切回 YAML 模式后状态未还原：%v", tt.Texts())
+	}
+
+	// 4. All 4 grouped option checkboxes work cleanly and update preview.
+	// 仅已启用: toggling off exposes disabled ssh.corp.example.com
+	if tt.HasText("'DOMAIN,ssh.corp.example.com,nelan'") {
+		t.Fatalf("默认开启「仅已启用」不应包含已停用应用：%v", tt.Texts())
+	}
+	if err := tt.Click("仅已启用"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !tt.HasText("'DOMAIN,ssh.corp.example.com,nelan'") {
+		t.Fatalf("取消「仅已启用」后应包含已停用应用：%v", tt.Texts())
+	}
+	if err := tt.Click("仅已启用"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+
+	// 仅在线: toggling off exposes offline backup.corp.example.com
+	if tt.HasText("'DOMAIN,backup.corp.example.com,nelan'") {
+		t.Fatalf("默认开启「仅在线」不应包含离线接入点：%v", tt.Texts())
+	}
+	if err := tt.Click("仅在线"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !tt.HasText("'DOMAIN,backup.corp.example.com,nelan'") {
+		t.Fatalf("取消「仅在线」后应包含离线接入点：%v", tt.Texts())
+	}
+	if err := tt.Click("仅在线"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+
+	// no-resolve: toggling off removes ,no-resolve
+	if !tt.HasText("'IP-CIDR,10.30.0.0/24,nelan,no-resolve'") {
+		t.Fatalf("默认开启 no-resolve 应包含 ,no-resolve：%v", tt.Texts())
+	}
+	if err := tt.Click("no-resolve"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !tt.HasText("'IP-CIDR,10.30.0.0/24,nelan'") || tt.HasText(",no-resolve") {
+		t.Fatalf("取消 no-resolve 后规则未更新：%v", tt.Texts())
+	}
+
+	// 分组注释: toggling off removes group comment line
+	if !tt.HasText("  # 办公网 · 内部 GitLab") {
+		t.Fatalf("默认开启分组注释应包含分组注释行：%v", tt.Texts())
+	}
+	if err := tt.Click("分组注释"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if tt.HasText("  # 办公网 · 内部 GitLab") {
+		t.Fatalf("取消分组注释后不应再显示分组注释：%v", tt.Texts())
+	}
+
+	// 5. Smaller 900x640 window preserves non-clipped layout and generous code preview.
+	tt.Resize(900, 640)
+	tt.Frame()
+	smallMain, ok := tt.Find("main-card")
+	if !ok {
+		t.Fatal("900x640 下未找到 main-card")
+	}
+	smallPreview, ok := tt.Find("覆写代码预览")
+	if !ok || smallPreview.H < 150 {
+		t.Fatalf("900x640 下代码预览高度不足：ok=%v rect=%+v", ok, smallPreview)
+	}
+	for _, ctrl := range []string{"override-config-card", "override-preview-card", "路由测试目标", "测试路由"} {
+		r, found := tt.Find(ctrl)
+		if !found || r.X < smallMain.X || r.Y < smallMain.Y || r.X+r.W > smallMain.X+smallMain.W || r.Y+r.H > smallMain.Y+smallMain.H {
+			t.Fatalf("900x640 控件 %q 越出 main-card (%+v): ok=%v rect=%+v", ctrl, smallMain, found, r)
+		}
+	}
+
+	assertCleanUI(t, tt)
+
+	// 6. Disabled SOCKS5 shows warning badge in YAML & JS, hidden in RuleSet.
+	ttOff := ui.NewTester(workspace.View(service, "", workspace.NetworkOptions{}), 1080, 700)
+	defer ttOff.Close()
+	if err := ttOff.Click("覆写"); err != nil {
+		t.Fatal(err)
+	}
+	ttOff.Frame()
+	if !ttOff.HasText("SOCKS5 未启用") {
+		t.Fatalf("SOCKS5 未启用时 YAML 模式应提示警告标签：%v", ttOff.Texts())
+	}
+	if err := ttOff.Click("JS 脚本"); err != nil {
+		t.Fatal(err)
+	}
+	ttOff.Advance(240 * time.Millisecond)
+	if !ttOff.HasText("SOCKS5 未启用") {
+		t.Fatalf("SOCKS5 未启用时 JS 模式应提示警告标签：%v", ttOff.Texts())
+	}
+	if err := ttOff.Click("规则集"); err != nil {
+		t.Fatal(err)
+	}
+	ttOff.Advance(240 * time.Millisecond)
+	if ttOff.HasText("SOCKS5 未启用") {
+		t.Fatalf("规则集模式不应显示 SOCKS5 状态标签：%v", ttOff.Texts())
+	}
+	assertCleanUI(t, ttOff)
 }
