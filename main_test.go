@@ -8,6 +8,7 @@ import (
 	"image"
 	"image/color"
 	"image/png"
+	"math"
 	"net"
 	"net/netip"
 	"path/filepath"
@@ -345,8 +346,8 @@ func TestSidebarCollapseAndNavigation(t *testing.T) {
 		t.Fatal(err)
 	}
 	tt.Advance(240 * time.Millisecond)
-	if tt.HasText("nelan") {
-		t.Fatalf("折叠状态应隐藏 nelan 文字只保留 Logo：%v", tt.Texts())
+	if wm, ok := tt.AccessNamed("nelan"); !ok || !wm.Offscreen || wm.Bounds.W != 0 {
+		t.Fatalf("折叠状态应裁剪隐藏 nelan 文字：ok=%v info=%+v", ok, wm)
 	}
 
 	// Navigate while collapsed via aria-label
@@ -382,13 +383,16 @@ func TestSidebarCollapseAndNavigation(t *testing.T) {
 		t.Fatalf("未能切换到设置页面：%v", tt.Texts())
 	}
 
-	// Expand sidebar back
+	// Expand sidebar back by clicking the bottom toggle button ("展开侧边栏").
 	if err := tt.Click("展开侧边栏"); err != nil {
 		t.Fatal(err)
 	}
 	tt.Advance(240 * time.Millisecond)
-	if !tt.HasText("nelan") {
-		t.Fatalf("展开后应重新显示 nelan 文字：%v", tt.Texts())
+	if wm, ok := tt.AccessNamed("nelan"); !ok || wm.Offscreen || wm.Bounds.W <= 0 {
+		t.Fatalf("展开后应恢复 nelan wordmark 可见：ok=%v info=%+v", ok, wm)
+	}
+	if toggleBtn, ok := tt.AccessByRole(ui.RoleButton, "收起侧边栏"); !ok || toggleBtn.Offscreen || toggleBtn.Bounds.W <= 0 {
+		t.Fatalf("展开后应恢复「收起侧边栏」按钮：ok=%v info=%+v", ok, toggleBtn)
 	}
 
 	if err := tt.Click("首页"); err != nil {
@@ -920,13 +924,16 @@ func TestShortcutsAppsFilterLogsFilterAndWorstCase(t *testing.T) {
 	// Ctrl+B toggles sidebar collapse & expand.
 	tt.Key(ui.Cmd, ui.KeyB)
 	tt.Advance(240 * time.Millisecond)
-	if tt.HasText("nelan") {
-		t.Fatalf("Ctrl+B 应折叠侧边栏并隐藏 nelan：%v", tt.Texts())
+	if wm, ok := tt.AccessNamed("nelan"); !ok || !wm.Offscreen || wm.Bounds.W != 0 {
+		t.Fatalf("Ctrl+B 应折叠侧边栏并裁剪隐藏 nelan：ok=%v info=%+v", ok, wm)
 	}
 	tt.Key(ui.Cmd, ui.KeyB)
 	tt.Advance(240 * time.Millisecond)
-	if !tt.HasText("nelan") {
-		t.Fatalf("再次按 Ctrl+B 应展开侧边栏：%v", tt.Texts())
+	if wm, ok := tt.AccessNamed("nelan"); !ok || wm.Offscreen || wm.Bounds.W <= 0 {
+		t.Fatalf("再次按 Ctrl+B 应展开侧边栏：ok=%v info=%+v", ok, wm)
+	}
+	if toggleBtn, ok := tt.AccessByRole(ui.RoleButton, "收起侧边栏"); !ok || toggleBtn.Offscreen {
+		t.Fatalf("再次按 Ctrl+B 应恢复「收起侧边栏」按钮：ok=%v info=%+v", ok, toggleBtn)
 	}
 
 	// Ctrl+N opens Add Profile modal, Escape closes it.
@@ -1288,6 +1295,394 @@ func TestOverridePageAndRouteTester(t *testing.T) {
 	waitUntil(t, tt, "choice deleted and conflict restored", func() bool {
 		return !tt.HasText("已固定归属：") && tt.HasText("路由冲突")
 	})
+
+	assertCleanUI(t, tt)
+}
+
+func TestPageHeadersAligned(t *testing.T) {
+	service, err := app.Open(filepath.Join(t.TempDir(), "config.json"), nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+
+	tt := ui.NewTester(workspace.View(service, network.DefaultSOCKSAddress, workspace.NetworkOptions{}), 1080, 700)
+	defer tt.Close()
+
+	assertAlignedMode := func(mode string, wantSidebarY float32) {
+		t.Helper()
+		sb, ok := tt.Find("sidebar")
+		if !ok || sb.Y != wantSidebarY {
+			t.Fatalf("%s 下 sidebar.Y = %v (ok=%v), want %.1f", mode, sb.Y, ok, wantSidebarY)
+		}
+		logoImg, ok := tt.Find("sidebar-logo-image")
+		if !ok {
+			t.Fatalf("%s 下未找到 sidebar-logo-image", mode)
+		}
+		header, ok := tt.Find("page-header")
+		wantHeaderY := wantSidebarY + 1
+		if !ok || header.Y != wantHeaderY || header.H != 56 {
+			t.Fatalf("%s 下 page-header = %+v (ok=%v), want Y=%.1f H=56", mode, header, ok, wantHeaderY)
+		}
+		logoCenterY := logoImg.Y + logoImg.H/2
+		headerCenterY := header.Y + header.H/2
+		if math.Abs(float64(logoCenterY-headerCenterY)) > 1.0 {
+			t.Fatalf("%s 下 sidebar-logo-image 垂直中心 (%.2f) 与 page-header 垂直中心 (%.2f) 未对齐 (diff=%.2f > 1.0)",
+				mode, logoCenterY, headerCenterY, math.Abs(float64(logoCenterY-headerCenterY)))
+		}
+		t.Logf("%s: sidebar=%+v sidebar-logo-image=%+v (centerY=%.2f) page-header=%+v (centerY=%.2f)",
+			mode, sb, logoImg, logoCenterY, header, headerCenterY)
+	}
+
+	// 1. Fullscreen / default headless TitleBar{} (Height=0): titlebar collapses cleanly to 12px outer margin.
+	assertAlignedMode("Fullscreen(initial)", 12)
+	if !tt.DragRegionAt(ui.Point{X: 500, Y: 6}) || !tt.DragRegionAt(ui.Point{X: 500, Y: 40}) {
+		t.Fatal("全屏顶部边距与页眉空白区域应支持拖拽窗口")
+	}
+
+	// 2. Windowed Windows TitleBarHeight=32 inset titlebar (Right=138 for caption buttons).
+	tt.SetTitleBar(ui.TitleBar{Height: 32, Right: 138, Bottom: 32})
+	tt.Frame()
+	assertAlignedMode("Windowed-Windows(32px)", 32)
+	if !tt.DragRegionAt(ui.Point{X: 500, Y: 16}) || !tt.DragRegionAt(ui.Point{X: 500, Y: 60}) {
+		t.Fatal("Windows 32px 标题栏条带及卡片页眉空白拖拽区域未生效")
+	}
+
+	pages := []struct {
+		nav      string
+		title    string
+		rightBtn string
+	}{
+		{nav: "首页", title: "首页", rightBtn: "添加接入点"},
+		{nav: "应用", title: "应用"},
+		{nav: "覆写", title: "覆写", rightBtn: "复制覆写"},
+		{nav: "日志", title: "日志", rightBtn: "清空"},
+		{nav: "设置", title: "设置", rightBtn: "保存设置"},
+	}
+
+	var want ui.Rect
+	for i, pg := range pages {
+		if i > 0 {
+			if err := tt.Click(pg.nav); err != nil {
+				t.Fatalf("切换到 %s 失败: %v", pg.nav, err)
+			}
+			tt.Frame()
+		}
+		info, ok := tt.AccessByRole(ui.RoleText, pg.title)
+		if !ok {
+			t.Fatalf("页面 %s 未找到标题 %q", pg.nav, pg.title)
+		}
+		got := info.Bounds
+		if i == 0 {
+			want = got
+		} else if got.X != want.X || got.Y != want.Y || got.H != want.H {
+			t.Fatalf("页面 %s 标题位置与首页不齐: got=%+v want=(X=%.1f Y=%.1f H=%.1f)", pg.nav, got, want.X, want.Y, want.H)
+		}
+		t.Logf("page %s title bounds: X=%.1f Y=%.1f W=%.1f H=%.1f", pg.nav, got.X, got.Y, got.W, got.H)
+
+		if pg.rightBtn != "" {
+			btnRect, ok := tt.Find(pg.rightBtn)
+			if !ok {
+				t.Fatalf("页面 %s 未找到页眉按钮 %q", pg.nav, pg.rightBtn)
+			}
+			if btnRect.Y < 32 {
+				t.Fatalf("1080x700 下页面 %s 按钮 %q 顶边 %.1f 侵入 Windows 32px 标题栏控件区", pg.nav, pg.rightBtn, btnRect.Y)
+			}
+		}
+	}
+
+	// Verify minimum window width 840x560 keeps all header right buttons below 32px Windows strip and inside FloatingMainCard.
+	tt.Resize(840, 560)
+	for _, pg := range pages {
+		if err := tt.Click(pg.nav); err != nil {
+			t.Fatalf("840x560 切换到 %s 失败: %v", pg.nav, err)
+		}
+		tt.Frame()
+		if pg.rightBtn != "" {
+			btnRect, ok := tt.Find(pg.rightBtn)
+			if !ok {
+				t.Fatalf("840x560 下页面 %s 未找到页眉按钮 %q", pg.nav, pg.rightBtn)
+			}
+			if btnRect.Y < 32 || btnRect.X+btnRect.W > 840-12 {
+				t.Fatalf("840x560 下页面 %s 按钮 %q 越界: rect=%+v", pg.nav, pg.rightBtn, btnRect)
+			}
+			t.Logf("840x560 page %s rightBtn %q bounds=(%.1f, %.1f, %.1fx%.1f)",
+				pg.nav, pg.rightBtn, btnRect.X, btnRect.Y, btnRect.W, btnRect.H)
+		}
+	}
+
+	// 3. Windowed macOS traffic lights (Height=32, Left=68, Bottom=22): slim 32px bar across full width, aligned at Y=32/33.
+	tt.Resize(1080, 700)
+	tt.SetTitleBar(ui.TitleBar{Height: 32, Left: 68, Bottom: 22})
+	tt.Frame()
+	assertAlignedMode("Windowed-macOS(32px)", 32)
+	if err := tt.Click("首页"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if addBtn, ok := tt.Find("添加接入点"); !ok || math.Abs(float64((addBtn.X+addBtn.W)-(1080-12-1-24))) > 1 {
+		t.Fatalf("macOS TitleBar 下页眉按钮右侧应与卡片内边距对齐 (1043): ok=%v rect=%+v", ok, addBtn)
+	}
+
+	// 4. Transition back to Fullscreen (TitleBar{} zero): collapses cleanly from 32px to 12px while staying aligned.
+	tt.SetTitleBar(ui.TitleBar{})
+	tt.Frame()
+	assertAlignedMode("Fullscreen(re-entered)", 12)
+
+	assertCleanUI(t, tt)
+}
+
+func TestSidebarCollapseSharedElementTransition(t *testing.T) {
+	service, err := app.Open(filepath.Join(t.TempDir(), "config.json"), nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+
+	tt := ui.NewTester(workspace.View(service, network.DefaultSOCKSAddress, workspace.NetworkOptions{}), 1080, 700)
+	defer tt.Close()
+
+	targets := []string{
+		"sidebar-logo-image",
+		"nav-home-icon",
+		"nav-apps-icon",
+		"nav-override-icon",
+		"nav-logs-icon",
+		"sidebar-toggle-icon",
+		"nav-settings-icon",
+	}
+
+	capture := func() map[string]ui.Rect {
+		out := make(map[string]ui.Rect, len(targets))
+		for _, name := range targets {
+			r, ok := tt.Find(name)
+			if !ok {
+				t.Fatalf("未找到元素 %q", name)
+			}
+			out[name] = r
+		}
+		return out
+	}
+
+	assertStationary := func(phase string, base, cur map[string]ui.Rect) {
+		t.Helper()
+		for _, name := range targets {
+			b, c := base[name], cur[name]
+			if c.X != b.X || c.Y != b.Y || c.W != b.W || c.H != b.H {
+				t.Fatalf("%s 阶段 %q 发生位移或缩放: got=%+v want=%+v", phase, name, c, b)
+			}
+		}
+	}
+
+	expanded := capture()
+	sbExpanded, ok := tt.Find("sidebar")
+	if !ok || sbExpanded.W != 212 {
+		t.Fatalf("展开状态 sidebar 宽度 = %v (ok=%v), want 212", sbExpanded.W, ok)
+	}
+
+	// Verify sidebar-toggle sits directly above nav-settings at the bottom of the sidebar.
+	toggleRect, ok := tt.Find("收起侧边栏")
+	if !ok {
+		t.Fatal("未找到「收起侧边栏」按钮")
+	}
+	settingsRect, ok := tt.Find("设置")
+	if !ok {
+		t.Fatal("未找到「设置」导航项")
+	}
+	if toggleRect.Y+toggleRect.H >= settingsRect.Y || toggleRect.X != settingsRect.X {
+		t.Fatalf("sidebar-toggle 应紧贴位于 nav-settings 正上方且同 X: toggle=%+v settings=%+v", toggleRect, settingsRect)
+	}
+	t.Logf("expanded sidebar=%.1f logo=(%.1f,%.1f) nav-home-icon=(%.1f,%.1f) toggle-icon=(%.1f,%.1f) toggle=(%.1f,%.1f,%.1fx%.1f) settings=(%.1f,%.1f,%.1fx%.1f)",
+		sbExpanded.W,
+		expanded["sidebar-logo-image"].X, expanded["sidebar-logo-image"].Y,
+		expanded["nav-home-icon"].X, expanded["nav-home-icon"].Y,
+		expanded["sidebar-toggle-icon"].X, expanded["sidebar-toggle-icon"].Y,
+		toggleRect.X, toggleRect.Y, toggleRect.W, toggleRect.H,
+		settingsRect.X, settingsRect.Y, settingsRect.W, settingsRect.H)
+
+	// Collapse via bottom toggle button.
+	if err := tt.Click("收起侧边栏"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Mid-transition (~100ms into 200ms transition).
+	tt.Advance(100 * time.Millisecond)
+	mid := capture()
+	sbMid, _ := tt.Find("sidebar")
+	if sbMid.W >= 212 || sbMid.W <= 68 {
+		t.Fatalf("过渡中 sidebar 宽度应介于 68..212，实际=%v", sbMid.W)
+	}
+	assertStationary("mid-collapse(100ms)", expanded, mid)
+
+	// Settled collapsed state (350ms total).
+	tt.Advance(250 * time.Millisecond)
+	collapsed := capture()
+	sbCollapsed, _ := tt.Find("sidebar")
+	if sbCollapsed.W != 68 {
+		t.Fatalf("折叠状态 sidebar 宽度 = %v, want 68", sbCollapsed.W)
+	}
+	assertStationary("collapsed(350ms)", expanded, collapsed)
+
+	// Pill shrinks cleanly to 44px width when collapsed.
+	homePill, ok := tt.Find("首页")
+	if !ok || homePill.W != 44 {
+		t.Fatalf("折叠状态 nav-home 胶囊宽度 = %v (ok=%v), want 44", homePill.W, ok)
+	}
+
+	// Clicking logo while collapsed must NOT expand the sidebar.
+	logoRect, ok := tt.Find("sidebar-logo")
+	if !ok {
+		t.Fatal("折叠状态下未找到 sidebar-logo")
+	}
+	tt.ClickAt(logoRect.Center())
+	tt.Advance(250 * time.Millisecond)
+	if sbStillCollapsed, _ := tt.Find("sidebar"); sbStillCollapsed.W != 68 {
+		t.Fatalf("折叠状态下点击 sidebar-logo 不应展开侧边栏: width=%v, want 68", sbStillCollapsed.W)
+	}
+
+	// Bottom toggle button switches to enabled "展开侧边栏"; wordmark is clipped offscreen.
+	toggleInfo, ok := tt.AccessByRole(ui.RoleButton, "展开侧边栏")
+	if !ok || toggleInfo.Disabled {
+		t.Fatalf("折叠状态下底部切换按钮应处于可用「展开侧边栏」状态: ok=%v info=%+v", ok, toggleInfo)
+	}
+	if wm, ok := tt.AccessNamed("nelan"); !ok || !wm.Offscreen || wm.Bounds.W != 0 {
+		t.Fatalf("折叠状态 wordmark 应被裁剪不可见: ok=%v info=%+v", ok, wm)
+	}
+
+	// Click bottom toggle item to expand back to 212px without moving icons/logo/toggle-icon.
+	if err := tt.Click("展开侧边栏"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Advance(100 * time.Millisecond)
+	assertStationary("mid-expand(100ms)", expanded, capture())
+
+	tt.Advance(250 * time.Millisecond)
+	sbReexpanded, _ := tt.Find("sidebar")
+	if sbReexpanded.W != 212 {
+		t.Fatalf("重新展开后 sidebar 宽度 = %v, want 212", sbReexpanded.W)
+	}
+	assertStationary("re-expanded(350ms)", expanded, capture())
+
+	assertCleanUI(t, tt)
+}
+
+func TestHomeTopRightCardsAligned(t *testing.T) {
+	service, err := app.Open(filepath.Join(t.TempDir(), "config.json"), nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+
+	proxyMode := app.NewProxyMode(&fakeProxySys{}, service.DialHTTPContext)
+	tunMode := app.NewTunMode(func() []netip.Prefix {
+		return []netip.Prefix{netip.MustParsePrefix("10.10.0.0/16")}
+	}, service.DialContext, func(context.Context, []netip.Prefix, tun.Dial) (app.TunDevice, error) {
+		return &fakeTunDev{name: "NelanTest"}, nil
+	})
+	app.LinkModes(proxyMode, tunMode)
+	defer proxyMode.Close(context.Background())
+	defer tunMode.Close(context.Background())
+
+	tt := ui.NewTester(workspace.View(service, network.DefaultSOCKSAddress, workspace.NetworkOptions{
+		Proxy: proxyMode,
+		TUN:   tunMode,
+	}), 1080, 700)
+	defer tt.Close()
+
+	checkAtSize := func(w, h float32) {
+		t.Helper()
+		socksIcon, ok := tt.Find("home-socks-icon")
+		if !ok {
+			t.Fatal("未找到 home-socks-icon")
+		}
+		proxyIcon, ok := tt.Find("home-proxy-icon")
+		if !ok {
+			t.Fatal("未找到 home-proxy-icon")
+		}
+		tunIcon, ok := tt.Find("home-tun-icon")
+		if !ok {
+			t.Fatal("未找到 home-tun-icon")
+		}
+		if socksIcon.X != proxyIcon.X || socksIcon.W != proxyIcon.W || socksIcon.H != proxyIcon.H {
+			t.Fatalf("%.0fx%.0f 下 home-socks-icon (%+v) 与 home-proxy-icon (%+v) X/尺寸未对齐", w, h, socksIcon, proxyIcon)
+		}
+		if tunIcon.Y != proxyIcon.Y || tunIcon.W != proxyIcon.W || tunIcon.H != proxyIcon.H {
+			t.Fatalf("%.0fx%.0f 下 home-tun-icon (%+v) 与 home-proxy-icon (%+v) Y/尺寸未对齐", w, h, tunIcon, proxyIcon)
+		}
+
+		// Verify labels and switches do not overlap or get squeezed to 0/truncated.
+		proxyLabelInfo, ok := tt.AccessByRole(ui.RoleText, "系统代理")
+		if !ok {
+			t.Fatal("未找到系统代理标题")
+		}
+		proxyLabel := proxyLabelInfo.Bounds
+		proxySwitch, ok := tt.AccessByRole(ui.RoleSwitch, "系统代理")
+		if !ok || math.Abs(float64(proxySwitch.Bounds.W-40)) > 0.5 {
+			t.Fatalf("%.0fx%.0f 下系统代理开关异常: ok=%v info=%+v", w, h, ok, proxySwitch)
+		}
+		if proxyLabel.X < proxyIcon.X+proxyIcon.W || proxyLabel.X+proxyLabel.W > proxySwitch.Bounds.X || proxyLabel.W < 58 {
+			t.Fatalf("%.0fx%.0f 下系统代理文本空间不足或越界: label=%+v icon=%+v switch=%+v", w, h, proxyLabel, proxyIcon, proxySwitch.Bounds)
+		}
+
+		tunLabelInfo, ok := tt.AccessByRole(ui.RoleText, "TUN 模式")
+		if !ok {
+			t.Fatal("未找到 TUN 模式标题")
+		}
+		tunLabel := tunLabelInfo.Bounds
+		tunSwitch, ok := tt.AccessByRole(ui.RoleSwitch, "TUN 模式")
+		if !ok || math.Abs(float64(tunSwitch.Bounds.W-40)) > 0.5 {
+			t.Fatalf("%.0fx%.0f 下 TUN 模式开关异常: ok=%v info=%+v", w, h, ok, tunSwitch)
+		}
+		if tunLabel.X < tunIcon.X+tunIcon.W || tunLabel.X+tunLabel.W > tunSwitch.Bounds.X || tunLabel.W < 58 {
+			t.Fatalf("%.0fx%.0f 下 TUN 模式文本空间不足或越界: label=%+v icon=%+v switch=%+v", w, h, tunLabel, tunIcon, tunSwitch.Bounds)
+		}
+
+		t.Logf("%.0fx%.0f icons: socks=%+v proxy=%+v tun=%+v; labels: proxyW=%.1f tunW=%.1f",
+			w, h, socksIcon, proxyIcon, tunIcon, proxyLabel.W, tunLabel.W)
+	}
+
+	checkAtSize(1080, 700)
+	tt.Resize(840, 560)
+	checkAtSize(840, 560)
+
+	assertCleanUI(t, tt)
+}
+
+func TestControlHeightsUnifiedInPages(t *testing.T) {
+	service, err := app.Open(filepath.Join(t.TempDir(), "config.json"), nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+
+	tt := ui.NewTester(workspace.View(service, network.DefaultSOCKSAddress, workspace.NetworkOptions{}), 1080, 700)
+	defer tt.Close()
+
+	// Override page: Select, TextField, and Button must share canonical SizeMD height (36px).
+	if err := tt.Click("覆写"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+
+	for _, name := range []string{"接入点范围", "代理节点名称", "路由测试目标", "测试路由", "复制覆写"} {
+		r, ok := tt.Find(name)
+		if !ok {
+			t.Fatalf("覆写页面未找到控件 %q", name)
+		}
+		if r.H != 36 {
+			t.Fatalf("覆写页面控件 %q 高度 = %v, want 36 (bounds=%+v)", name, r.H, r)
+		}
+		t.Logf("override control %q height=%.1f", name, r.H)
+	}
+
+	// Logs page: search TextField uses canonical SizeSM height (32px).
+	if err := tt.Click("日志"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if r, ok := tt.Find("筛选日志"); !ok || r.H != 32 {
+		t.Fatalf("日志页搜索框高度 = %v (ok=%v), want 32", r.H, ok)
+	}
 
 	assertCleanUI(t, tt)
 }

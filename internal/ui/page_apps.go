@@ -145,9 +145,9 @@ func (w *workspace) renderAppsPage() {
 	}, slices.Equal)
 
 	ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.Gap(0)).Children(func() {
-		pageHeader(
+		w.pageHeader(
 			func() {
-				ui.Text("应用").Style(kit.TextHeading)
+				ui.Text("应用").Key("page-title").Style(kit.TextHeading, style.SingleLine(true))
 				ui.Show(func() bool { return appStats.Get().total > 0 }, func() {
 					kit.StatusBadge(func() string {
 						s := appStats.Get()
@@ -231,8 +231,8 @@ func (w *workspace) renderAppsPage() {
 								kit.WithKey("input-apps-search"),
 								kit.WithAriaLabel("搜索应用"),
 								kit.WithInputRef(&w.appsSearchEl),
+								kit.WithInputSize(kit.SizeSM),
 								kit.WithFullWidth(),
-								kit.WithStyle(style.Padding(6, 12, 6, 34), style.MinHeight(32)),
 							)
 						})
 						renderFilterPills(w.appsFilter, appFilterOptions)
@@ -247,7 +247,7 @@ func (w *workspace) renderAppsPage() {
 			style.Width(style.Fill),
 			style.Grow(1),
 			style.MinHeight(0),
-			style.PaddingTop(12),
+			style.PaddingTop(14),
 			style.PaddingX(24),
 			style.PaddingBottom(16),
 		).Children(func() {

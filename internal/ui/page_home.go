@@ -43,9 +43,9 @@ func (w *workspace) renderHomePage() {
 	}
 
 	ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.Gap(0)).Children(func() {
-		pageHeader(
+		w.pageHeader(
 			func() {
-				ui.Text("首页").Style(kit.TextHeading)
+				ui.Text("首页").Key("page-title").Style(kit.TextHeading, style.SingleLine(true))
 			},
 			func() {
 				kit.Button("添加接入点",
@@ -73,7 +73,7 @@ func (w *workspace) renderHomePage() {
 					style.Grow(1),
 					style.Basis(0),
 					style.MinWidth(0),
-					style.Padding(13, 18),
+					style.Padding(13, 16),
 					style.Gap(6),
 					style.Justify(style.SpaceBetween),
 					style.Radius(14),
@@ -166,10 +166,11 @@ func (w *workspace) renderHomePage() {
 				})
 
 				// Right Column: SOCKS5 Entry card + 2 equal tactile Switch cards.
-				ui.Column().Style(style.Grow(2.02), style.Basis(0), style.MinWidth(0), style.Gap(10)).Children(func() {
+				const homeIconTileSize float32 = 34
+				ui.Column().Style(style.Grow(2.65), style.Basis(0), style.MinWidth(0), style.Gap(10)).Children(func() {
 					// Top Card: Unified SOCKS5 Entry
 					kit.Card(func() {
-						ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(12)).Children(func() {
+						ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(10)).Children(func() {
 							kit.IconTileDynamic(kit.IconServer, func() kit.StatusTone {
 								if w.socksErr.Get() != "" {
 									return kit.ToneDanger
@@ -178,7 +179,7 @@ func (w *workspace) renderHomePage() {
 									return kit.ToneAccent
 								}
 								return kit.ToneNeutral
-							}, 36)
+							}, homeIconTileSize).Key("home-socks-icon").Label("home-socks-icon")
 
 							ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(3)).Children(func() {
 								ui.Text("统一入口 (SOCKS5)").Style(kit.TextSection)
@@ -222,17 +223,13 @@ func (w *workspace) renderHomePage() {
 					// Bottom Row: System Proxy & TUN Mode tactile switch cards
 					ui.Row().Style(style.Width(style.Fill), style.Gap(10), style.Align(style.Stretch)).Children(func() {
 						kit.Card(func() {
-							ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(9)).Children(func() {
-								ui.Icon(kit.IconGlobe).Style(
-									style.Size(18),
-									style.NoShrink(true),
-									style.Dynamic(func() style.Attr {
-										if w.proxyOn.Get() {
-											return style.TextColor(kit.Tokens.AccentFg)
-										}
-										return style.TextColor(kit.Tokens.TextMuted)
-									}),
-								)
+							ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(10)).Children(func() {
+								kit.IconTileDynamic(kit.IconGlobe, func() kit.StatusTone {
+									if w.proxyOn.Get() {
+										return kit.ToneAccent
+									}
+									return kit.ToneNeutral
+								}, homeIconTileSize).Key("home-proxy-icon").Label("home-proxy-icon")
 								ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(2)).Children(func() {
 									ui.Text("系统代理").Style(style.FontSize(13), style.FontWeight(style.Semibold), style.TextColor(kit.Tokens.TextPrimary), style.SingleLine(true))
 									ui.Text(func() string {
@@ -262,25 +259,21 @@ func (w *workspace) renderHomePage() {
 							style.Grow(1),
 							style.Basis(0),
 							style.MinWidth(0),
-							style.Padding(10, 12),
+							style.Padding(12, 14),
 							style.Justify(style.Center),
-							style.Hover(style.BorderColor(kit.Tokens.BorderStrong)),
-							style.When(w.proxyOn.Get, style.Background(kit.Tokens.AccentSoft)),
+							style.When(w.proxyOn.Get, style.BorderColor(kit.Tokens.AccentBorder)),
+							style.Hover(style.BorderColor(kit.Tokens.BorderStrong), style.Background(kit.Tokens.SubCardHover)),
 							kit.HoverTransition,
 						)
 
 						kit.Card(func() {
-							ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(9)).Children(func() {
-								ui.Icon(kit.IconShield).Style(
-									style.Size(18),
-									style.NoShrink(true),
-									style.Dynamic(func() style.Attr {
-										if w.tunOn.Get() {
-											return style.TextColor(kit.Tokens.AccentFg)
-										}
-										return style.TextColor(kit.Tokens.TextMuted)
-									}),
-								)
+							ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(10)).Children(func() {
+								kit.IconTileDynamic(kit.IconShield, func() kit.StatusTone {
+									if w.tunOn.Get() {
+										return kit.ToneAccent
+									}
+									return kit.ToneNeutral
+								}, homeIconTileSize).Key("home-tun-icon").Label("home-tun-icon")
 								ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(2)).Children(func() {
 									ui.Text("TUN 模式").Style(style.FontSize(13), style.FontWeight(style.Semibold), style.TextColor(kit.Tokens.TextPrimary), style.SingleLine(true))
 									ui.Text(func() string {
@@ -310,10 +303,10 @@ func (w *workspace) renderHomePage() {
 							style.Grow(1),
 							style.Basis(0),
 							style.MinWidth(0),
-							style.Padding(10, 12),
+							style.Padding(12, 14),
 							style.Justify(style.Center),
-							style.Hover(style.BorderColor(kit.Tokens.BorderStrong)),
-							style.When(w.tunOn.Get, style.Background(kit.Tokens.AccentSoft)),
+							style.When(w.tunOn.Get, style.BorderColor(kit.Tokens.AccentBorder)),
+							style.Hover(style.BorderColor(kit.Tokens.BorderStrong), style.Background(kit.Tokens.SubCardHover)),
 							kit.HoverTransition,
 						)
 					})

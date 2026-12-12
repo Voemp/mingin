@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -157,16 +158,24 @@ func main() {
 
 	mygo.App.WhenReady(func() {
 		win = mygo.NewWindow(mygo.WindowOptions{
-			Title:     "nelan",
-			Width:     1080,
-			Height:    700,
-			MinWidth:  840,
-			MinHeight: 560,
-			StateKey:  "main",
-			Content:   ui.View(workspace.View(service, socksMgr.Address(), options)),
+			Title:                "nelan",
+			Width:                1080,
+			Height:               700,
+			MinWidth:             840,
+			MinHeight:            560,
+			StateKey:             "main",
+			TitleBarStyle:        mygo.TitleBarHiddenInset,
+			TitleBarHeight:       32,
+			TrafficLightPosition: &mygo.Point{X: 14, Y: 10},
+			Content:              ui.View(workspace.View(service, socksMgr.Address(), options)),
 		})
 		if err := win.SetIcon(assets.WindowIconPNG); err != nil {
 			logger.Printf("设置窗口图标失败：%v", err)
+		}
+		if runtime.GOOS == "darwin" {
+			if err := mygo.App.Dock.SetIcon(assets.AppIconPNG); err != nil {
+				logger.Printf("设置 Dock 图标失败：%v", err)
+			}
 		}
 		win.OnClose(func(e *mygo.CloseEvent) {
 			if !quitting {

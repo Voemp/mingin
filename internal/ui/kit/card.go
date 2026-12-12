@@ -58,6 +58,7 @@ var (
 		style.FontWeight(style.Medium),
 		style.SingleLine(true),
 		style.NoWrap(true),
+		style.PaddingBottom(1),
 	)
 
 	toneStyles = map[StatusTone]struct {

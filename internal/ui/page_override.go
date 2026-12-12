@@ -146,9 +146,9 @@ func (w *workspace) renderOverridePage() {
 	}
 
 	ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.Gap(0)).Children(func() {
-		pageHeader(
+		w.pageHeader(
 			func() {
-				ui.Text("覆写").Style(kit.TextHeading)
+				ui.Text("覆写").Key("page-title").Style(kit.TextHeading, style.SingleLine(true))
 				kit.Badge(func() string {
 					return formatOverrideStatsBadge(overrideResult.Get())
 				}, kit.ToneAccent, style.FontFeatures("tnum"))
@@ -211,6 +211,7 @@ func (w *workspace) renderOverridePage() {
 					}
 					return opts
 				},
+					kit.WithSelectSize(kit.SizeMD),
 					kit.WithSelectWidth(168),
 					kit.WithKey("select-override-scope"),
 					kit.WithAriaLabel("接入点范围"),
@@ -221,8 +222,8 @@ func (w *workspace) renderOverridePage() {
 						kit.WithPlaceholder("代理名 (nelan)"),
 						kit.WithKey("input-override-proxy-name"),
 						kit.WithAriaLabel("代理节点名称"),
+						kit.WithInputSize(kit.SizeMD),
 						kit.WithFullWidth(),
-						kit.WithStyle(style.MinWidth(136), style.Padding(6, 10), style.MinHeight(34)),
 					)
 				})
 
@@ -324,8 +325,8 @@ func (w *workspace) renderOverridePage() {
 							kit.WithAriaLabel("路由测试目标"),
 							kit.WithOnSubmit(runTest),
 							kit.WithInputRef(&w.overrideSearchEl),
+							kit.WithInputSize(kit.SizeMD),
 							kit.WithFullWidth(),
-							kit.WithStyle(style.Padding(6, 12, 6, 34), style.MinHeight(36)),
 						)
 					})
 					kit.Button("测试路由",

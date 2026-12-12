@@ -154,7 +154,7 @@ var (
 	}
 
 	// Typography bundles.
-	TextHeading = style.Of(style.FontSize(22), style.FontWeight(style.Bold), style.TextColor(Tokens.TextPrimary), style.LetterSpacing(-0.3))
+	TextHeading = style.Of(style.FontSize(22), style.FontWeight(style.Bold), style.TextColor(Tokens.TextPrimary), style.LetterSpacing(-0.3), style.PaddingBottom(2))
 	TextTitle   = style.Of(style.FontSize(17), style.FontWeight(style.Semibold), style.TextColor(Tokens.TextPrimary), style.LetterSpacing(-0.2))
 	TextSection = style.Of(style.FontSize(14), style.FontWeight(style.Semibold), style.TextColor(Tokens.TextPrimary))
 	TextBody    = style.Of(style.FontSize(13.5), style.FontWeight(style.Regular), style.TextColor(Tokens.TextPrimary))

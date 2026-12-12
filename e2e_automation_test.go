@@ -47,12 +47,18 @@ type autoWindow struct {
 }
 
 type autoNode struct {
-	ID      string   `json:"id"`
-	Parent  string   `json:"parent,omitempty"`
-	Role    string   `json:"role"`
-	Key     any      `json:"key,omitempty"`
-	Label   string   `json:"label,omitempty"`
-	Value   string   `json:"value,omitempty"`
+	ID     string `json:"id"`
+	Parent string `json:"parent,omitempty"`
+	Role   string `json:"role"`
+	Key    any    `json:"key,omitempty"`
+	Label  string `json:"label,omitempty"`
+	Value  string `json:"value,omitempty"`
+	Bounds struct {
+		X      float64 `json:"x"`
+		Y      float64 `json:"y"`
+		Width  float64 `json:"width"`
+		Height float64 `json:"height"`
+	} `json:"bounds"`
 	States  []string `json:"states,omitempty"`
 	Actions []string `json:"actions,omitempty"`
 }
@@ -171,6 +177,20 @@ func (c *autoClient) pressKey(t *testing.T, winID int, key string) {
 	})
 }
 
+func (c *autoClient) pointerMove(t *testing.T, winID int, x, y float64) {
+	t.Helper()
+	c.call(t, "input", map[string]any{
+		"window": winID,
+		"events": []map[string]any{
+			{
+				"type": "pointerMove",
+				"x":    x,
+				"y":    y,
+			},
+		},
+	})
+}
+
 func (c *autoClient) capturePNG(t *testing.T, winID int) []byte {
 	t.Helper()
 	raw := c.call(t, "capture", map[string]any{"window": winID})
@@ -207,6 +227,44 @@ func treeHasLabel(tr autoTree, want string) bool {
 		}
 	}
 	return false
+}
+
+func tryFindNodeByKey(tr autoTree, key string) (autoNode, bool) {
+	for _, n := range tr.Nodes {
+		if k, ok := n.Key.(string); ok && k == key {
+			return n, true
+		}
+	}
+	return autoNode{}, false
+}
+
+func findNodeByKey(t *testing.T, tr autoTree, key string) autoNode {
+	t.Helper()
+	if n, ok := tryFindNodeByKey(tr, key); ok {
+		return n
+	}
+	t.Fatalf("UI 树中未找到 key=%q", key)
+	return autoNode{}
+}
+
+func nodeHasState(n autoNode, state string) bool {
+	for _, s := range n.States {
+		if s == state {
+			return true
+		}
+	}
+	return false
+}
+
+func assertNear(t *testing.T, name string, got, want, tol float64) {
+	t.Helper()
+	diff := got - want
+	if diff < 0 {
+		diff = -diff
+	}
+	if diff > tol {
+		t.Fatalf("%s 超出容差：got=%.2f, want=%.2f (tol=%.2f)", name, got, want, tol)
+	}
 }
 
 func savePNGBytesIfConfigured(t *testing.T, name string, data []byte) {
@@ -347,7 +405,7 @@ func TestE2EAutomationLiveWindow(t *testing.T) {
 
 	client.idle(t, winID)
 	homeTree := client.tree(t, winID)
-	for _, wantKey := range []string{"sidebar-toggle", "nav-home", "nav-apps", "nav-override", "nav-logs", "nav-settings", "btn-add-profile"} {
+	for _, wantKey := range []string{"sidebar", "sidebar-logo", "sidebar-toggle", "nav-home", "nav-apps", "nav-override", "nav-logs", "nav-settings", "btn-add-profile", "home-socks-icon", "home-proxy-icon", "page-title"} {
 		if !treeHasKey(homeTree, wantKey) {
 			t.Fatalf("首页 UI 树缺少 key %q", wantKey)
 		}
@@ -358,26 +416,137 @@ func TestE2EAutomationLiveWindow(t *testing.T) {
 		}
 	}
 
-	// 1. Live Home
+	assertCommonPageGeometry := func(pageName string, tr autoTree, refTitle *autoNode, rightBtnKey string) {
+		t.Helper()
+		sb := findNodeByKey(t, tr, "sidebar")
+		logo := findNodeByKey(t, tr, "sidebar-logo")
+		logoImg := findNodeByKey(t, tr, "sidebar-logo-image")
+		header := findNodeByKey(t, tr, "page-header")
+		assertNear(t, pageName+" sidebar.Y", sb.Bounds.Y, 32, 0.5)
+		assertNear(t, pageName+" page-header.Y", header.Bounds.Y, 33, 0.5)
+		assertNear(t, pageName+" page-header.Height", header.Bounds.Height, 56, 0.5)
+		logoCenterY := logo.Bounds.Y + logo.Bounds.Height/2
+		logoImgCenterY := logoImg.Bounds.Y + logoImg.Bounds.Height/2
+		headerCenterY := header.Bounds.Y + header.Bounds.Height/2
+		assertNear(t, pageName+" sidebar-logo centerY vs page-header centerY", logoCenterY, headerCenterY, 1.0)
+		assertNear(t, pageName+" sidebar-logo-image centerY vs page-header centerY", logoImgCenterY, headerCenterY, 1.0)
+		if rightBtnKey != "" {
+			btn := findNodeByKey(t, tr, rightBtnKey)
+			if btn.Bounds.Y < 32 {
+				t.Fatalf("[%s] 页眉按钮 %q 顶边 %.2f 侵入 32px 标题栏控件区", pageName, rightBtnKey, btn.Bounds.Y)
+			}
+			t.Logf("[%s] %s bounds=(%.2f, %.2f, %.2fx%.2f)",
+				pageName, rightBtnKey, btn.Bounds.X, btn.Bounds.Y, btn.Bounds.Width, btn.Bounds.Height)
+		}
+		title := findNodeByKey(t, tr, "page-title")
+		if refTitle != nil {
+			assertNear(t, pageName+" page-title.X", title.Bounds.X, refTitle.Bounds.X, 0.5)
+			assertNear(t, pageName+" page-title.Y", title.Bounds.Y, refTitle.Bounds.Y, 0.5)
+			assertNear(t, pageName+" page-title.Height", title.Bounds.Height, refTitle.Bounds.Height, 0.5)
+		}
+		t.Logf("[%s] sidebar.Y=%.2f sidebar-logo=(%.2f, %.2f, %.2fx%.2f, centerY=%.2f) sidebar-logo-image=(%.2f, %.2f, %.2fx%.2f, centerY=%.2f) page-header=(%.2f, %.2f, %.2fx%.2f, centerY=%.2f) page-title=(%.2f, %.2f, %.2fx%.2f)",
+			pageName, sb.Bounds.Y,
+			logo.Bounds.X, logo.Bounds.Y, logo.Bounds.Width, logo.Bounds.Height, logoCenterY,
+			logoImg.Bounds.X, logoImg.Bounds.Y, logoImg.Bounds.Width, logoImg.Bounds.Height, logoImgCenterY,
+			header.Bounds.X, header.Bounds.Y, header.Bounds.Width, header.Bounds.Height, headerCenterY,
+			title.Bounds.X, title.Bounds.Y, title.Bounds.Width, title.Bounds.Height)
+	}
+
+	homeTitle := findNodeByKey(t, homeTree, "page-title")
+	assertCommonPageGeometry("Home", homeTree, nil, "btn-add-profile")
+
+	// Verify sidebar-toggle sits directly above nav-settings at the bottom of the sidebar.
+	toggleNode := findNodeByKey(t, homeTree, "sidebar-toggle")
+	settingsNode := findNodeByKey(t, homeTree, "nav-settings")
+	if toggleNode.Bounds.Y+toggleNode.Bounds.Height >= settingsNode.Bounds.Y {
+		t.Fatalf("sidebar-toggle 应位于 nav-settings 正上方：toggle=%+v settings=%+v", toggleNode.Bounds, settingsNode.Bounds)
+	}
+	assertNear(t, "sidebar-toggle.X vs nav-settings.X", toggleNode.Bounds.X, settingsNode.Bounds.X, 0.5)
+
+	socksIcon := findNodeByKey(t, homeTree, "home-socks-icon")
+	proxyIcon := findNodeByKey(t, homeTree, "home-proxy-icon")
+	assertNear(t, "home-socks-icon.X vs home-proxy-icon.X", socksIcon.Bounds.X, proxyIcon.Bounds.X, 0.5)
+	assertNear(t, "home-socks-icon.Width vs home-proxy-icon.Width", socksIcon.Bounds.Width, proxyIcon.Bounds.Width, 0.5)
+	assertNear(t, "home-socks-icon.Height vs home-proxy-icon.Height", socksIcon.Bounds.Height, proxyIcon.Bounds.Height, 0.5)
+	t.Logf("[Home] home-socks-icon bounds=(%.2f, %.2f, %.2f x %.2f), home-proxy-icon bounds=(%.2f, %.2f, %.2f x %.2f)",
+		socksIcon.Bounds.X, socksIcon.Bounds.Y, socksIcon.Bounds.Width, socksIcon.Bounds.Height,
+		proxyIcon.Bounds.X, proxyIcon.Bounds.Y, proxyIcon.Bounds.Width, proxyIcon.Bounds.Height)
+
+	// 1. Live Home (expanded)
 	savePNGBytesIfConfigured(t, "live_01_home.png", client.capturePNG(t, winID))
 
-	// 2. Collapse sidebar
+	// Hover SOCKS5 card and System Proxy card on Home
+	client.pointerMove(t, winID, socksIcon.Bounds.X+socksIcon.Bounds.Width/2, socksIcon.Bounds.Y+socksIcon.Bounds.Height/2)
+	client.idle(t, winID)
+	savePNGBytesIfConfigured(t, "live_01b_home_hover_socks.png", client.capturePNG(t, winID))
+
+	client.pointerMove(t, winID, proxyIcon.Bounds.X+proxyIcon.Bounds.Width/2, proxyIcon.Bounds.Y+proxyIcon.Bounds.Height/2)
+	client.idle(t, winID)
+	savePNGBytesIfConfigured(t, "live_01c_home_hover_proxy.png", client.capturePNG(t, winID))
+
+	// Record expanded sidebar & nav/logo/toggle bounds before collapsing.
+	sidebarExpanded := findNodeByKey(t, homeTree, "sidebar")
+	assertNear(t, "expanded sidebar.Width", sidebarExpanded.Bounds.Width, 212, 0.5)
+	stablePosKeys := []string{
+		"sidebar-logo",
+		"sidebar-logo-image",
+		"nav-home",
+		"nav-apps",
+		"nav-override",
+		"nav-logs",
+		"sidebar-toggle",
+		"nav-settings",
+	}
+	for _, iconKey := range []string{"nav-home-icon", "nav-apps-icon", "nav-override-icon", "nav-logs-icon", "sidebar-toggle-icon", "nav-settings-icon"} {
+		if _, ok := tryFindNodeByKey(homeTree, iconKey); ok {
+			stablePosKeys = append(stablePosKeys, iconKey)
+		}
+	}
+	expandedPos := make(map[string]autoNode, len(stablePosKeys))
+	for _, k := range stablePosKeys {
+		expandedPos[k] = findNodeByKey(t, homeTree, k)
+	}
+
+	// 2. Collapse sidebar via bottom sidebar-toggle
 	client.pressKey(t, winID, "sidebar-toggle")
 	client.idle(t, winID)
 	collapsedTree := client.tree(t, winID)
-	if treeHasLabel(collapsedTree, "nelan") {
-		t.Fatalf("折叠侧边栏后应隐藏 nelan 标题")
+	sidebarCollapsed := findNodeByKey(t, collapsedTree, "sidebar")
+	assertNear(t, "collapsed sidebar.Width", sidebarCollapsed.Bounds.Width, 68, 0.5)
+	sidebarLogoCollapsed := findNodeByKey(t, collapsedTree, "sidebar-logo")
+	sidebarToggleCollapsed := findNodeByKey(t, collapsedTree, "sidebar-toggle")
+	if sidebarToggleCollapsed.Label != "展开侧边栏" {
+		t.Fatalf("折叠侧边栏后 sidebar-toggle 标签应为「展开侧边栏」，got=%q", sidebarToggleCollapsed.Label)
 	}
-	if !treeHasLabel(collapsedTree, "展开侧边栏") {
-		t.Fatalf("折叠侧边栏后应显示「展开侧边栏」按钮")
+	if nodeHasState(sidebarToggleCollapsed, "disabled") {
+		t.Fatalf("折叠侧边栏后 sidebar-toggle 应保持可用状态，states=%v", sidebarToggleCollapsed.States)
 	}
-	savePNGBytesIfConfigured(t, "live_02_collapsed.png", client.capturePNG(t, winID))
+	for _, k := range stablePosKeys {
+		got := findNodeByKey(t, collapsedTree, k)
+		want := expandedPos[k]
+		assertNear(t, k+" collapsed X", got.Bounds.X, want.Bounds.X, 0.5)
+		assertNear(t, k+" collapsed Y", got.Bounds.Y, want.Bounds.Y, 0.5)
+	}
+	t.Logf("[Sidebar Collapsed] width=%.2f, sidebar-logo=(%.2f, %.2f, %.2fx%.2f), sidebar-toggle=(%.2f, %.2f, %.2fx%.2f)",
+		sidebarCollapsed.Bounds.Width,
+		sidebarLogoCollapsed.Bounds.X, sidebarLogoCollapsed.Bounds.Y,
+		sidebarLogoCollapsed.Bounds.Width, sidebarLogoCollapsed.Bounds.Height,
+		sidebarToggleCollapsed.Bounds.X, sidebarToggleCollapsed.Bounds.Y,
+		sidebarToggleCollapsed.Bounds.Width, sidebarToggleCollapsed.Bounds.Height,
+	)
+	savePNGBytesIfConfigured(t, "live_home_collapsed.png", client.capturePNG(t, winID))
 
-	// Expand sidebar again
+	// Expand sidebar again via bottom sidebar-toggle
 	client.pressKey(t, winID, "sidebar-toggle")
 	client.idle(t, winID)
-	if expandedTree := client.tree(t, winID); !treeHasLabel(expandedTree, "nelan") {
-		t.Fatalf("重新展开侧边栏后应显示 nelan 标题")
+	expandedTree := client.tree(t, winID)
+	sidebarReexpanded := findNodeByKey(t, expandedTree, "sidebar")
+	assertNear(t, "re-expanded sidebar.Width", sidebarReexpanded.Bounds.Width, 212, 0.5)
+	for _, k := range stablePosKeys {
+		got := findNodeByKey(t, expandedTree, k)
+		want := expandedPos[k]
+		assertNear(t, k+" re-expanded X", got.Bounds.X, want.Bounds.X, 0.5)
+		assertNear(t, k+" re-expanded Y", got.Bounds.Y, want.Bounds.Y, 0.5)
 	}
 
 	// 3. Open Add Profile modal
@@ -399,33 +568,46 @@ func TestE2EAutomationLiveWindow(t *testing.T) {
 	// 4. Apps page
 	client.pressKey(t, winID, "nav-apps")
 	client.idle(t, winID)
-	if appsTree := client.tree(t, winID); !treeHasLabel(appsTree, "接入点未连接") {
+	appsTree := client.tree(t, winID)
+	if !treeHasLabel(appsTree, "接入点未连接") {
 		t.Fatalf("切换到应用页面后未显示预期内容")
 	}
+	assertCommonPageGeometry("Apps", appsTree, &homeTitle, "")
 	savePNGBytesIfConfigured(t, "live_04_apps.png", client.capturePNG(t, winID))
 
 	// 4b. Override page
 	client.pressKey(t, winID, "nav-override")
 	client.idle(t, winID)
-	if overrideTree := client.tree(t, winID); !treeHasKey(overrideTree, "btn-copy-override") || !treeHasLabel(overrideTree, "YAML 覆写") {
+	overrideTree := client.tree(t, winID)
+	if !treeHasKey(overrideTree, "btn-copy-override") || !treeHasLabel(overrideTree, "YAML 覆写") {
 		t.Fatalf("切换到覆写页面后未显示预期内容")
+	}
+	assertCommonPageGeometry("Override", overrideTree, &homeTitle, "btn-copy-override")
+	for _, ctrlKey := range []string{"select-override-scope", "input-override-proxy-name", "input-route-test", "btn-run-route-test", "btn-copy-override"} {
+		ctrlNode := findNodeByKey(t, overrideTree, ctrlKey)
+		assertNear(t, "Override "+ctrlKey+".Height", ctrlNode.Bounds.Height, 36, 0.5)
+		t.Logf("[Override] %s bounds=(%.2f, %.2f, %.2f x %.2f)", ctrlKey, ctrlNode.Bounds.X, ctrlNode.Bounds.Y, ctrlNode.Bounds.Width, ctrlNode.Bounds.Height)
 	}
 	savePNGBytesIfConfigured(t, "live_04b_override.png", client.capturePNG(t, winID))
 
 	// 5. Logs page
 	client.pressKey(t, winID, "nav-logs")
 	client.idle(t, winID)
-	if logsTree := client.tree(t, winID); !treeHasKey(logsTree, "switch-auto-scroll") {
+	logsTree := client.tree(t, winID)
+	if !treeHasKey(logsTree, "switch-auto-scroll") {
 		t.Fatalf("切换到日志页面后缺少 switch-auto-scroll")
 	}
+	assertCommonPageGeometry("Logs", logsTree, &homeTitle, "btn-clear-logs")
 	savePNGBytesIfConfigured(t, "live_05_logs.png", client.capturePNG(t, winID))
 
 	// 6. Settings page
 	client.pressKey(t, winID, "nav-settings")
 	client.idle(t, winID)
-	if settingsTree := client.tree(t, winID); !treeHasLabel(settingsTree, "网络与代理") {
+	settingsTree := client.tree(t, winID)
+	if !treeHasLabel(settingsTree, "网络与代理") {
 		t.Fatalf("切换到设置页面后缺少「网络与代理」")
 	}
+	assertCommonPageGeometry("Settings", settingsTree, &homeTitle, "btn-save-settings")
 	savePNGBytesIfConfigured(t, "live_06_settings.png", client.capturePNG(t, winID))
 }
 

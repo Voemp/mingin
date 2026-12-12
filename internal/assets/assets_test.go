@@ -43,9 +43,13 @@ func TestEmbeddedPNGs(t *testing.T) {
 				{b.Min.X, b.Max.Y - 1},
 				{b.Max.X - 1, b.Max.Y - 1},
 			} {
-				if _, _, _, a := img.At(pt[0], pt[1]).RGBA(); a != 0xffff {
-					t.Fatalf("%s corner (%d,%d) alpha = %d, want opaque (65535)", tc.name, pt[0], pt[1], a)
+				if _, _, _, a := img.At(pt[0], pt[1]).RGBA(); a != 0 {
+					t.Fatalf("%s corner (%d,%d) alpha = %d, want transparent (0)", tc.name, pt[0], pt[1], a)
 				}
+			}
+			cx, cy := b.Min.X+b.Dx()/2, b.Min.Y+b.Dy()/2
+			if _, _, _, a := img.At(cx, cy).RGBA(); a != 0xffff {
+				t.Fatalf("%s center (%d,%d) alpha = %d, want opaque (65535)", tc.name, cx, cy, a)
 			}
 		})
 	}

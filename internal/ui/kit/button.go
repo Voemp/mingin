@@ -16,14 +16,55 @@ const (
 	ButtonSoftAccent
 )
 
-// ButtonSize selects the padding, typography, and corner radius scale.
-type ButtonSize uint8
+// ControlSize selects the height, padding, typography, and corner radius scale
+// shared across kit controls (Button, IconButton, Select, and TextField).
+type ControlSize uint8
 
 const (
-	SizeMD ButtonSize = iota
+	SizeMD ControlSize = iota
 	SizeSM
 	SizeLG
 )
+
+// ButtonSize is an alias for ControlSize preserved for existing callers.
+type ButtonSize = ControlSize
+
+// Canonical rendered control heights (in DIPs) for each ControlSize.
+const (
+	ControlHeightSM float32 = 32
+	ControlHeightMD float32 = 36
+	ControlHeightLG float32 = 40
+)
+
+// ControlHeight returns the canonical rendered height in DIPs for size.
+func ControlHeight(size ControlSize) float32 {
+	switch size {
+	case SizeSM:
+		return ControlHeightSM
+	case SizeLG:
+		return ControlHeightLG
+	default:
+		return ControlHeightMD
+	}
+}
+
+type controlScale struct {
+	height   float32
+	radius   float32
+	fontSize float32
+	iconSize float32
+}
+
+func controlScaleOf(size ControlSize) controlScale {
+	switch size {
+	case SizeSM:
+		return controlScale{height: ControlHeightSM, radius: 9, fontSize: 12.5, iconSize: 14}
+	case SizeLG:
+		return controlScale{height: ControlHeightLG, radius: 11, fontSize: 14, iconSize: 18}
+	default:
+		return controlScale{height: ControlHeightMD, radius: 10, fontSize: 13.5, iconSize: 16}
+	}
+}
 
 type commonConfig struct {
 	applyDisabled func(ui.Element)
@@ -128,7 +169,7 @@ func (buttonOption) isButtonOption() {}
 type buttonConfig struct {
 	common  commonConfig
 	variant ButtonVariant
-	size    ButtonSize
+	size    ControlSize
 	icon    *ui.SVG
 	iconFn  func() *ui.SVG
 	onClick func()
@@ -139,8 +180,8 @@ func WithVariant(v ButtonVariant) ButtonOption {
 	return buttonOption{fn: func(c *buttonConfig) { c.variant = v }}
 }
 
-// WithSize sets the ButtonSize of a Button or IconButton.
-func WithSize(s ButtonSize) ButtonOption {
+// WithSize sets the ControlSize of a Button or IconButton.
+func WithSize(s ControlSize) ButtonOption {
 	return buttonOption{fn: func(c *buttonConfig) { c.size = s }}
 }
 
@@ -241,26 +282,32 @@ func variantStyle(v ButtonVariant) style.Attr {
 	}
 }
 
-func buttonSizeMetrics(sz ButtonSize) (attr style.Attr, iconSize float32) {
+func buttonSizeMetrics(sz ControlSize) (attr style.Attr, iconSize float32) {
+	sc := controlScaleOf(sz)
+	var padX, gap float32 = 16, 7
 	switch sz {
 	case SizeSM:
-		return style.Of(style.Height(32), style.Padding(0, 12), style.Radius(9), style.FontSize(12.5), style.Gap(5)), 14
+		padX, gap = 12, 5
 	case SizeLG:
-		return style.Of(style.Height(40), style.Padding(0, 20), style.Radius(11), style.FontSize(14), style.Gap(8)), 18
-	default:
-		return style.Of(style.Height(36), style.Padding(0, 16), style.Radius(10), style.FontSize(13.5), style.Gap(7)), 16
+		padX, gap = 20, 8
 	}
+	return style.Of(
+		style.Height(sc.height),
+		style.Padding(0, padX),
+		style.Radius(sc.radius),
+		style.FontSize(sc.fontSize),
+		style.Gap(gap),
+	), sc.iconSize
 }
 
-func iconButtonSizeMetrics(sz ButtonSize) (attr style.Attr, iconSize float32) {
-	switch sz {
-	case SizeSM:
-		return style.Of(style.Size(32, 32), style.Padding(0), style.Radius(9)), 14
-	case SizeLG:
-		return style.Of(style.Size(40, 40), style.Padding(0), style.Radius(11)), 18
-	default:
-		return style.Of(style.Size(36, 36), style.Padding(0), style.Radius(10)), 16
-	}
+func iconButtonSizeMetrics(sz ControlSize) (attr style.Attr, iconSize float32) {
+	sc := controlScaleOf(sz)
+	return style.Of(
+		style.Width(sc.height),
+		style.Height(sc.height),
+		style.Padding(0),
+		style.Radius(sc.radius),
+	), sc.iconSize
 }
 
 func collectButtonConfig(defVariant ButtonVariant, opts []ButtonOption) buttonConfig {

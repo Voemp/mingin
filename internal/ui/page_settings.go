@@ -167,9 +167,9 @@ func (w *workspace) renderSettingsPage() {
 	}
 
 	ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.Gap(0)).Children(func() {
-		pageHeader(
+		w.pageHeader(
 			func() {
-				ui.Text("设置").Style(kit.TextHeading)
+				ui.Text("设置").Key("page-title").Style(kit.TextHeading, style.SingleLine(true))
 				ui.Show(dirty.Get, func() {
 					kit.StatusBadge("未保存更改", kit.ToneWarning)
 				})
@@ -200,7 +200,7 @@ func (w *workspace) renderSettingsPage() {
 		})
 
 		ui.ScrollView().Style(style.Width(style.Fill), style.Grow(1), style.MinHeight(0)).Children(func() {
-			ui.Column().Style(style.Width(style.Fill), style.PaddingTop(16), style.PaddingX(24), style.PaddingBottom(20), style.Gap(12)).Children(func() {
+			ui.Column().Style(style.Width(style.Fill), style.PaddingTop(14), style.PaddingX(24), style.PaddingBottom(20), style.Gap(12)).Children(func() {
 				// Network & Proxy card
 				kit.Card(func() {
 					ui.Text("网络与代理").Style(kit.TextTitle)

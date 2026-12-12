@@ -653,3 +653,86 @@ func TestIconTileAndHeroGradient(t *testing.T) {
 
 	assertCleanReactiveGraph(t, tt)
 }
+
+func TestUniformControlHeights(t *testing.T) {
+	checkSize := func(sz ControlSize, wantH float32) {
+		t.Helper()
+		selVal := ui.NewSignal("Option A")
+		dynVal := ui.NewSignal("Dyn A")
+		plainVal := ui.NewSignal("")
+		iconVal := ui.NewSignal("")
+		var plainRef, iconRef ui.Element
+		type namedEl struct {
+			name string
+			el   ui.Element
+		}
+		var els []namedEl
+
+		tt := ui.NewTester(func() {
+			ui.Row().Style(style.Padding(12), style.Gap(8), style.Align(style.Center)).Children(func() {
+				els = append(els,
+					namedEl{"Button(Primary)", Button("Save", WithVariant(ButtonPrimary), WithSize(sz))},
+					namedEl{"Button(Icon)", Button("Edit", WithVariant(ButtonSecondary), WithSize(sz), WithIcon(IconEdit))},
+					namedEl{"IconButton", IconButton(IconCopy, "Copy", WithSize(sz))},
+					namedEl{"Select", Select(selVal, []string{"Option A", "Option B"}, WithSelectSize(sz), WithAriaLabel("Select"))},
+					namedEl{"SelectDynamic", SelectDynamic(dynVal, func() []string { return []string{"Dyn A", "Dyn B"} }, WithSelectSize(sz), WithAriaLabel("SelectDynamic"))},
+					namedEl{"TextField(plain)", TextField(plainVal, WithInputSize(sz), WithPlaceholder("Plain"), WithInputRef(&plainRef))},
+					namedEl{"TextField(icon)", TextField(iconVal, WithInputSize(sz), WithLeadingIcon(IconSearch), WithPlaceholder("Search"), WithInputRef(&iconRef))},
+				)
+			})
+		}, 1200, 140)
+
+		for _, item := range els {
+			b := item.el.Bounds()
+			if b.H != wantH {
+				t.Fatalf("size=%v %s Bounds().H = %v, want %v (bounds=%+v)", sz, item.name, b.H, wantH, b)
+			}
+			t.Logf("size=%v %s height=%.1f", sz, item.name, b.H)
+		}
+
+		// Verify single-line text & caret stay vertically centered and unclipped inside fixed-height inputs.
+		for _, tc := range []struct {
+			name  string
+			label string
+			ref   ui.Element
+			val   *ui.Signal[string]
+		}{
+			{"plain", "Plain", plainRef, plainVal},
+			{"icon", "Search", iconRef, iconVal},
+		} {
+			if err := tt.Click(tc.label); err != nil {
+				t.Fatalf("size=%v click %s input: %v", sz, tc.name, err)
+			}
+			tt.Type("abc")
+			tt.Frame()
+			if tc.val.Peek() != "abc" {
+				t.Fatalf("size=%v %s typed value = %q, want abc", sz, tc.name, tc.val.Peek())
+			}
+			r := tc.ref.Bounds()
+			caret := tt.TextInputState().Caret
+			midY := float32(caret.Y) + float32(caret.H)/2
+			if caret.H <= 0 || float32(caret.Y) < r.Y || float32(caret.Y+caret.H) > r.Y+r.H {
+				t.Fatalf("size=%v %s caret clipped/out of bounds: caret=%+v input=%+v", sz, tc.name, caret, r)
+			}
+			if midY < r.Y+r.H/3 || midY > r.Y+2*r.H/3 {
+				t.Fatalf("size=%v %s caret not vertically centered: midY=%v input=%+v", sz, tc.name, midY, r)
+			}
+		}
+
+		assertCleanReactiveGraph(t, tt)
+	}
+
+	if got := ControlHeight(SizeSM); got != 32 {
+		t.Fatalf("ControlHeight(SizeSM) = %v, want 32", got)
+	}
+	if got := ControlHeight(SizeMD); got != 36 {
+		t.Fatalf("ControlHeight(SizeMD) = %v, want 36", got)
+	}
+	if got := ControlHeight(SizeLG); got != 40 {
+		t.Fatalf("ControlHeight(SizeLG) = %v, want 40", got)
+	}
+
+	checkSize(SizeSM, 32)
+	checkSize(SizeMD, 36)
+	checkSize(SizeLG, 40)
+}

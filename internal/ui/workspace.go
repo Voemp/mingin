@@ -197,6 +197,7 @@ type workspace struct {
 
 	activePage       *ui.Signal[PageID]
 	sidebarCollapsed *ui.Signal[bool]
+	titleBar         ui.Reader[ui.TitleBar]
 
 	state *ui.Signal[app.State]
 	stats *ui.Signal[app.TrafficStats]
@@ -517,6 +518,9 @@ func (w *workspace) focusActiveSearch() {
 }
 
 func (w *workspace) render() {
+	c := ui.Current()
+	w.titleBar = c.TitleBar()
+
 	ui.Shortcut(ui.Cmd, ui.Key1, func() { w.activePage.Set(PageHome) })
 	ui.Shortcut(ui.Cmd, ui.Key2, func() { w.activePage.Set(PageApps) })
 	ui.Shortcut(ui.Cmd, ui.Key3, func() { w.activePage.Set(PageOverride) })
@@ -530,21 +534,38 @@ func (w *workspace) render() {
 	})
 	ui.Shortcut(ui.Cmd, ui.KeyF, w.focusActiveSearch)
 
-	ui.Box().Style(
+	ui.Column().Style(
 		style.Width(style.Fill),
 		style.Height(style.Fill),
 		style.Background(kit.Tokens.WindowBg),
 	).Children(func() {
-		ui.Row().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
+		ui.Box().Key("window-titlebar").DragWindow().Style(
+			style.Width(style.Fill),
+			style.NoShrink(true),
+			style.Height(func() float32 {
+				if h := w.titleBar.Get().Height; h > 0 {
+					return h
+				}
+				return 12
+			}),
+		)
+
+		ui.Row().Style(
+			style.Width(style.Fill),
+			style.Grow(1),
+			style.MinHeight(0),
+		).Children(func() {
 			w.renderSidebar()
 			ui.Box().Style(
 				style.Grow(1),
 				style.MinWidth(0),
 				style.Height(style.Fill),
-				style.PaddingTop(12),
+				style.PaddingTop(0),
 				style.PaddingRight(12),
 				style.PaddingBottom(12),
 				style.PaddingLeft(2),
+				style.Background(kit.Tokens.WindowBg),
+				style.ZIndex(1),
 			).Children(func() {
 				kit.FloatingMainCard(func() {
 					ui.DynamicOn(w.activePage.Get, func(page PageID) {
@@ -561,7 +582,13 @@ func (w *workspace) render() {
 							w.renderHomePage()
 						}
 					})
-				}, style.Width(style.Fill), style.Height(style.Fill), style.Padding(0), style.Gap(0), style.Overflow(style.Clip))
+				},
+					style.Width(style.Fill),
+					style.Height(style.Fill),
+					style.Padding(0),
+					style.Gap(0),
+					style.Overflow(style.Clip),
+				)
 			})
 		})
 
@@ -581,13 +608,11 @@ type filterOption struct {
 	key   string
 }
 
-func pageHeader(left, right func()) {
-	ui.Row().Style(
+func (w *workspace) pageHeader(left, right func()) {
+	ui.Row().Key("page-header").Label("page-header").DragWindow().Style(
 		style.Width(style.Fill),
-		style.MinHeight(64),
-		style.PaddingTop(18),
-		style.PaddingBottom(14),
-		style.PaddingX(24),
+		style.Height(56),
+		style.Padding(0, 24),
 		style.Align(style.Center),
 		style.Gap(12),
 		style.NoShrink(true),

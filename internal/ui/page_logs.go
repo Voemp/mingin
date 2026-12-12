@@ -57,9 +57,9 @@ func (w *workspace) renderLogsPage() {
 	}, slices.Equal)
 
 	ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.Gap(0)).Children(func() {
-		pageHeader(
+		w.pageHeader(
 			func() {
-				ui.Text("日志").Style(kit.TextHeading)
+				ui.Text("日志").Key("page-title").Style(kit.TextHeading, style.SingleLine(true))
 				kit.Badge(func() string {
 					total := len(w.logs.Get())
 					shown := len(filteredLogs.Get())
@@ -98,7 +98,7 @@ func (w *workspace) renderLogsPage() {
 		// Compact filter toolbar: level pills + keyword search
 		ui.Row().Style(
 			style.Width(style.Fill),
-			style.PaddingTop(12),
+			style.PaddingTop(14),
 			style.PaddingX(24),
 			style.PaddingBottom(12),
 			style.Align(style.Center),
@@ -114,8 +114,8 @@ func (w *workspace) renderLogsPage() {
 					kit.WithKey("input-logs-search"),
 					kit.WithAriaLabel("筛选日志"),
 					kit.WithInputRef(&w.logsSearchEl),
+					kit.WithInputSize(kit.SizeSM),
 					kit.WithFullWidth(),
-					kit.WithStyle(style.Padding(6, 12, 6, 34), style.MinHeight(32)),
 				)
 			})
 		})

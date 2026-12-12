@@ -18,6 +18,7 @@ func (inputOption) isInputOption() {}
 
 type inputConfig struct {
 	common           commonConfig
+	size             ControlSize
 	label            string
 	ref              *ui.Element
 	applyPlaceholder func(*ui.TextInputElement)
@@ -28,6 +29,11 @@ type inputConfig struct {
 	leadingIcon      *ui.SVG
 	errorText        func() string
 	hasError         bool
+}
+
+// WithInputSize sets the ControlSize of TextField.
+func WithInputSize(size ControlSize) InputOption {
+	return inputOption{fn: func(c *inputConfig) { c.size = size }}
 }
 
 // WithInputRef binds a ref to the underlying TextInput element so callers can call Focus().
@@ -86,18 +92,35 @@ func WithError[V ui.StringValue](v V) InputOption {
 	}}
 }
 
+func inputSizeMetrics(sz ControlSize, hasLeadingIcon bool) (attr style.Attr, iconLeft, iconSize float32) {
+	sc := controlScaleOf(sz)
+	var padX, padLeftWithIcon float32 = 12, 36
+	switch sz {
+	case SizeSM:
+		padX, padLeftWithIcon = 10, 30
+	case SizeLG:
+		padX, padLeftWithIcon = 14, 40
+	}
+	padLeft := padX
+	if hasLeadingIcon {
+		padLeft = padLeftWithIcon
+	}
+	return style.Of(
+		style.Height(sc.height),
+		style.Padding(0, padX, 0, padLeft),
+		style.Radius(sc.radius),
+		style.FontSize(sc.fontSize),
+	), padX, sc.iconSize
+}
+
 var (
 	inputFrameStyle = style.Of(
-		style.Padding(9, 12),
-		style.MinHeight(36),
 		style.MinWidth(120),
-		style.Radius(10),
 		style.Overflow(style.Clip),
 		style.Background(Tokens.ControlBg),
 		style.BorderWidth(1),
 		style.BorderColor(Tokens.Border),
 		style.TextColor(Tokens.TextPrimary),
-		style.FontSize(13.5),
 		style.Cursor(style.CursorText),
 		style.Hover(style.BorderColor(Tokens.BorderStrong)),
 		style.Focused(style.BorderColor(Tokens.Accent)),
@@ -129,7 +152,7 @@ var (
 // TextField renders a rounded text input with optional label, placeholder,
 // leading icon, password masking, and validation error text.
 func TextField(value *ui.Signal[string], opts ...InputOption) ui.Element {
-	var cfg inputConfig
+	cfg := inputConfig{size: SizeMD}
 	for _, opt := range opts {
 		switch o := opt.(type) {
 		case CommonOption:
@@ -146,19 +169,20 @@ func TextField(value *ui.Signal[string], opts ...InputOption) ui.Element {
 	}
 
 	buildInput := func() ui.Element {
+		sizeAttr, iconLeft, iconSize := inputSizeMetrics(cfg.size, cfg.leadingIcon != nil)
 		ed := ui.TextInput(value)
-		ed.BaseStyle(inputFrameStyle)
+		ed.BaseStyle(inputFrameStyle, sizeAttr)
 		if cfg.leadingIcon != nil {
-			ed.BaseStyle(inputFrameStyle, style.Padding(9, 12, 9, 36))
 			ed.Children(func() {
 				ui.Box().Style(
 					style.Position(style.Absolute),
-					style.Left(12),
+					style.Left(iconLeft),
 					style.Top(0),
 					style.Bottom(0),
+					style.Align(style.Center),
 					style.Justify(style.Center),
 				).IgnoreInput(true).Children(func() {
-					Icon(cfg.leadingIcon, 16, Tokens.TextMuted)
+					Icon(cfg.leadingIcon, iconSize, Tokens.TextMuted)
 				})
 			})
 		}

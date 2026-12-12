@@ -20,6 +20,7 @@ type selectConfig struct {
 	common      commonConfig
 	placeholder string
 	minWidth    float32
+	size        ControlSize
 }
 
 // WithSelectWidth sets the minimum width of the Select trigger.
@@ -27,15 +28,34 @@ func WithSelectWidth(w float32) SelectOption {
 	return selectOption{fn: func(c *selectConfig) { c.minWidth = w }}
 }
 
+// WithSelectSize sets the ControlSize of the Select trigger.
+func WithSelectSize(size ControlSize) SelectOption {
+	return selectOption{fn: func(c *selectConfig) { c.size = size }}
+}
+
+func selectSizeMetrics(sz ControlSize) (attr style.Attr, fontSize float32) {
+	sc := controlScaleOf(sz)
+	var padX float32 = 12
+	switch sz {
+	case SizeSM:
+		padX = 10
+	case SizeLG:
+		padX = 14
+	}
+	return style.Of(
+		style.Height(sc.height),
+		style.Padding(0, padX),
+		style.Radius(sc.radius),
+	), sc.fontSize
+}
+
 var (
 	selectTriggerStyle = style.Of(
 		style.Direction(style.Horizontal),
 		style.Align(style.Center),
 		style.Justify(style.SpaceBetween),
+		style.NoShrink(true),
 		style.Gap(8),
-		style.Padding(8, 12),
-		style.MinHeight(34),
-		style.Radius(10),
 		style.Cursor(style.CursorPointer),
 		style.Background(Tokens.ControlBg),
 		style.BorderWidth(1),
@@ -93,7 +113,7 @@ func SelectDynamic(selected *ui.Signal[string], options func() []string, opts ..
 }
 
 func buildSelect(selected *ui.Signal[string], options func() []string, opts ...SelectOption) ui.Element {
-	cfg := selectConfig{minWidth: 160}
+	cfg := selectConfig{minWidth: 160, size: SizeMD}
 	for _, opt := range opts {
 		switch o := opt.(type) {
 		case CommonOption:
@@ -109,9 +129,10 @@ func buildSelect(selected *ui.Signal[string], options func() []string, opts ...S
 		}
 	}
 
+	sizeAttr, fontSize := selectSizeMetrics(cfg.size)
 	open := ui.NewSignal(false)
 	sel := ui.SelectBaseOpen(selected, open)
-	trigger := sel.Trigger.BaseStyle(selectTriggerStyle, style.MinWidth(cfg.minWidth)).Value(selected)
+	trigger := sel.Trigger.BaseStyle(selectTriggerStyle, sizeAttr, style.MinWidth(cfg.minWidth)).Value(selected)
 	cfg.common.applyTo(trigger, true)
 
 	trigger.Children(func() {
@@ -124,7 +145,7 @@ func buildSelect(selected *ui.Signal[string], options func() []string, opts ...S
 			style.SingleLine(true),
 			style.Grow(1),
 			style.MinWidth(0),
-			style.FontSize(13.5),
+			style.FontSize(fontSize),
 			style.When(func() bool { return selected.Get() == "" }, style.TextColor(Tokens.TextMuted)),
 		)
 		Icon(IconChevronDown, 14, Tokens.TextMuted).Style(
