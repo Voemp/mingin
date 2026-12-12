@@ -1,0 +1,107 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run unit tests
+        env:
+          CGO_ENABLED: "0"
+        run: go test -count=1 ./...
+
+      - name: Run MyGo vet
+        shell: bash
+        run: |
+          go tool mygo vet .
+          go tool mygo vet internal/ui
+
+  build-windows:
+    name: Build Windows
+    needs: test
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build Windows packages
+        shell: pwsh
+        run: |
+          go tool mygo build -platform windows/amd64,windows/arm64 -o build .
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force dist | Out-Null
+          foreach ($arch in @("amd64", "arm64")) {
+            $dir = "build/windows-$arch"
+            Copy-Item "$dir/nelan-setup-*.exe" dist/ -ErrorAction SilentlyContinue
+            Compress-Archive -Path "$dir/nelan.exe" -DestinationPath "dist/nelan-windows-$arch.zip" -Force
+          }
+          Get-ChildItem dist
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: nelan-windows
+          path: dist/*
+          retention-days: 7
+
+  build-macos:
+    name: Build macOS
+    needs: test
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build macOS packages
+        run: |
+          go tool mygo build -platform darwin/arm64,darwin/amd64 -o build .
+          mkdir -p dist
+          cp build/darwin-arm64/nelan-*-arm64.dmg dist/
+          cp build/darwin-amd64/nelan-*-amd64.dmg dist/
+          ls -lh dist
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: nelan-macos
+          path: dist/*
+          retention-days: 7
