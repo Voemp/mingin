@@ -369,15 +369,7 @@ func (w *workspace) renderHomePage() {
 						kit.IconServer,
 						"还没有配置接入点",
 						"添加一个 aTrust 网关接入点，即可连接内网应用并使用统一 SOCKS5 / 系统代理 / TUN。",
-						func() {
-							kit.Button("添加第一个接入点",
-								kit.WithVariant(kit.ButtonPrimary),
-								kit.WithSize(kit.SizeMD),
-								kit.WithIcon(kit.IconPlus),
-								kit.WithKey("btn-empty-add-profile"),
-								kit.WithOnClick(w.openNewProfileModal),
-							)
-						},
+						nil,
 					)
 				})
 

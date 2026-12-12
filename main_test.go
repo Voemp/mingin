@@ -1756,3 +1756,43 @@ func TestControlHeightsUnifiedInPages(t *testing.T) {
 
 	assertCleanUI(t, tt)
 }
+
+func TestHomeEmptyStateWithoutRedundantAddButton(t *testing.T) {
+	service, err := app.Open(filepath.Join(t.TempDir(), "config.json"), nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+
+	tt := ui.NewTester(workspace.View(service, network.DefaultSOCKSAddress, workspace.NetworkOptions{}), 1080, 700)
+	defer tt.Close()
+
+	for _, want := range []string{
+		"还没有配置接入点",
+		"添加一个 aTrust 网关接入点，即可连接内网应用并使用统一 SOCKS5 / 系统代理 / TUN。",
+		"添加接入点",
+	} {
+		if !tt.HasText(want) {
+			t.Fatalf("首页空状态缺少文本 %q，当前文本：%v", want, tt.Texts())
+		}
+	}
+	if tt.HasText("添加第一个接入点") {
+		t.Fatalf("首页空状态不应再渲染「添加第一个接入点」按钮：%v", tt.Texts())
+	}
+	if _, found := tt.AccessByRole(ui.RoleButton, "添加第一个接入点"); found {
+		t.Fatal("首页空状态不应再包含「添加第一个接入点」按钮控件")
+	}
+	if btn, found := tt.AccessByRole(ui.RoleButton, "添加接入点"); !found || btn.Disabled {
+		t.Fatalf("首页接入点分组标题栏应保留可用「添加接入点」按钮：found=%v info=%+v", found, btn)
+	}
+
+	if err := tt.Click("添加接入点"); err != nil {
+		t.Fatalf("点击「添加接入点」失败：%v", err)
+	}
+	tt.Advance(240 * time.Millisecond)
+	if !tt.HasText("保存接入点") {
+		t.Fatalf("点击 btn-add-profile 后添加接入点弹窗未打开：%v", tt.Texts())
+	}
+
+	assertCleanUI(t, tt)
+}
