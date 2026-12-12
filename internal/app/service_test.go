@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"os"
 	"os/exec"
@@ -276,4 +278,114 @@ func TestCancelOnlyOneLogin(t *testing.T) {
 			t.Fatal("取消 A 后 B 未上线")
 		}
 	}
+}
+
+func TestDefaultConnectorCancelAutoLogin(t *testing.T) {
+	t.Run("CancelWhileStallingManifest", func(t *testing.T) {
+		arrived := make(chan struct{}, 1)
+		release := make(chan struct{})
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case arrived <- struct{}{}:
+			default:
+			}
+			<-release
+		}))
+		defer srv.Close()
+		defer close(release)
+
+		service, err := app.Open(filepath.Join(t.TempDir(), "config.json"), nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer service.Close()
+
+		if err := service.SaveProfile(store.Profile{
+			ID:        "auto-stall",
+			Name:      "自动登录卡住节点",
+			Gateway:   srv.URL,
+			Method:    "auth/smsCheckCode",
+			Phone:     "13800138000",
+			Domain:    "example.com",
+			AutoLogin: true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		service.StartAutoLogin()
+
+		select {
+		case <-arrived:
+		case <-time.After(5 * time.Second):
+			t.Fatal("未收到网关请求")
+		}
+
+		if err := service.Disconnect("auto-stall", false); err != nil {
+			t.Fatalf("Disconnect() error = %v", err)
+		}
+		st := service.State()
+		if len(st.Profiles) != 1 || st.Profiles[0].Status != app.Offline || st.Profiles[0].Pending != nil {
+			t.Fatalf("取消登录后状态应恢复 Offline：%#v", st.Profiles)
+		}
+	})
+
+	t.Run("CancelWhileWaitingChallenge", func(t *testing.T) {
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/public/manifest":
+				_, _ = io.WriteString(w, `{"code":0,"data":{}}`)
+			case "/passport/v1/public/authConfig":
+				_, _ = io.WriteString(w, `{"code":0,"data":{"isLogin":0,"csrfToken":"csrf1","antiReplayRand":"rand1","authServerInfoList":[{"authType":"auth/smsCheckCode","loginDomain":"example.com","authName":"SMS","authId":"1"}]}}`)
+			case "/passport/v1/public/sendSms":
+				_, _ = io.WriteString(w, `{"code":0,"data":{"tips":"sent","graphCheckCodeEnable":0}}`)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		service, err := app.Open(filepath.Join(t.TempDir(), "config.json"), nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer service.Close()
+
+		if err := service.SaveProfile(store.Profile{
+			ID:        "auto-sms",
+			Name:      "自动登录短信节点",
+			Gateway:   srv.URL,
+			Method:    "auth/smsCheckCode",
+			Phone:     "13800138000",
+			Domain:    "example.com",
+			AutoLogin: true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		ch, unsub := service.Subscribe()
+		defer unsub()
+		service.StartAutoLogin()
+
+		deadline := time.After(5 * time.Second)
+		for {
+			st := service.State()
+			if len(st.Profiles) == 1 && st.Profiles[0].Pending != nil {
+				break
+			}
+			select {
+			case <-ch:
+			case <-deadline:
+				t.Fatalf("等待短信验证弹窗超时：%+v", st.Profiles)
+			}
+		}
+
+		if err := service.Disconnect("auto-sms", false); err != nil {
+			t.Fatalf("Disconnect() error = %v", err)
+		}
+		st := service.State()
+		if len(st.Profiles) != 1 || st.Profiles[0].Status != app.Offline || st.Profiles[0].Pending != nil {
+			t.Fatalf("取消验证后状态应恢复 Offline：%#v", st.Profiles)
+		}
+	})
 }

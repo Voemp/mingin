@@ -11,7 +11,10 @@ import (
 	"image"
 	"image/color"
 	"image/png"
+	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"os"
 	"os/exec"
@@ -1174,4 +1177,168 @@ func TestRenderAllScreensAndStates(t *testing.T) {
 	stressTT.Advance(4300 * time.Millisecond)
 	saveImageIfConfigured(t, "state_13_worst_case_840x560.png", stressTT.Image())
 	assertCleanUI(t, stressTT)
+}
+
+func TestE2ECancelAutoLoginLiveWindow(t *testing.T) {
+	binName := "nelan-e2e-cancel"
+	if runtime.GOOS == "windows" {
+		binName += ".exe"
+	}
+	binPath := filepath.Join(t.TempDir(), binName)
+
+	buildCmd := exec.Command("go", "build", "-tags", "e2e", "-o", binPath, ".")
+	buildCmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+	if out, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("构建 e2e 可执行文件失败：%v\n%s", err, string(out))
+	}
+
+	runCase := func(t *testing.T, gatewayURL, cancelKey string) {
+		t.Helper()
+		cfgDir := t.TempDir()
+		socksPort := reserveFreeLoopbackPort(t)
+		cfg := store.Config{
+			Version: 1,
+			Profiles: []store.Profile{
+				{
+					ID:        "p1",
+					Name:      "自动登录测试网关",
+					Gateway:   gatewayURL,
+					Method:    "auth/smsCheckCode",
+					Phone:     "13800138000",
+					Domain:    "example.com",
+					Remember:  false,
+					AutoLogin: true,
+				},
+			},
+			Settings: store.Settings{
+				ListenAddress:              "127.0.0.1",
+				SOCKSPort:                  socksPort,
+				SOCKSEnabled:               store.BoolPtr(true),
+				HealthCheckIntervalSeconds: 60,
+				AutoReconnect:              store.BoolPtr(true),
+			},
+		}
+		if err := store.Save(filepath.Join(cfgDir, "config.json"), cfg); err != nil {
+			t.Fatalf("写入临时配置失败：%v", err)
+		}
+
+		// Keep the Unix socket path short for Windows AF_UNIX sun_path limits.
+		sockDir, err := os.MkdirTemp("", "mg-")
+		if err != nil {
+			t.Fatalf("创建临时 socket 目录失败：%v", err)
+		}
+		defer os.RemoveAll(sockDir)
+		sockPath := filepath.Join(sockDir, "a.sock")
+
+		var outBuf bytes.Buffer
+		cmd := exec.Command(binPath)
+		cmd.Stdout = &outBuf
+		cmd.Stderr = &outBuf
+		cmd.Env = append(os.Environ(),
+			"MYGO_AUTOMATION="+sockPath,
+			"NELAN_CONFIG_DIR="+cfgDir,
+			"NELAN_DISABLE_AUTO_UPDATE=1",
+		)
+		if err := cmd.Start(); err != nil {
+			t.Fatalf("启动 %s 失败：%v", binPath, err)
+		}
+
+		procDone := make(chan error, 1)
+		go func() {
+			procDone <- cmd.Wait()
+		}()
+		t.Cleanup(func() {
+			if cmd.Process != nil {
+				_ = cmd.Process.Kill()
+			}
+			select {
+			case <-procDone:
+			case <-time.After(5 * time.Second):
+			}
+		})
+
+		client := dialAutomationSocket(t, sockPath, procDone)
+		defer client.Close()
+
+		var winID int
+		deadline := time.Now().Add(15 * time.Second)
+		for {
+			ws := client.windows(t)
+			for _, w := range ws {
+				if w.Kind == "content" && w.Visible {
+					winID = w.ID
+					break
+				}
+			}
+			if winID != 0 {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("等待主窗口就绪超时，out=%s", outBuf.String())
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+
+		deadline = time.Now().Add(10 * time.Second)
+		for {
+			select {
+			case err := <-procDone:
+				t.Fatalf("取消前进程已退出：err=%v\n%s", err, outBuf.String())
+			default:
+			}
+			tr := client.tree(t, winID)
+			if treeHasKey(tr, cancelKey) {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("等待控件 %q 超时；out=%s", cancelKey, outBuf.String())
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+
+		client.pressKey(t, winID, cancelKey)
+
+		select {
+		case err := <-procDone:
+			t.Fatalf("点击 %q 后进程意外退出：err=%v\n%s", cancelKey, err, outBuf.String())
+		case <-time.After(1500 * time.Millisecond):
+		}
+
+		client.idle(t, winID)
+		tr := client.tree(t, winID)
+		if !treeHasKey(tr, "btn-login-p1") {
+			t.Fatalf("取消登录后应恢复 btn-login-p1，当前节点数=%d，out=%s", len(tr.Nodes), outBuf.String())
+		}
+		if treeHasKey(tr, "btn-cancel-challenge") || treeHasKey(tr, "btn-cancel-login-p1") {
+			t.Fatalf("取消登录后不应仍显示取消登录按钮：%s", outBuf.String())
+		}
+	}
+
+	t.Run("HomeCardCancelWhileConnecting", func(t *testing.T) {
+		release := make(chan struct{})
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			<-release
+		}))
+		defer srv.Close()
+		defer close(release)
+		runCase(t, srv.URL, "btn-cancel-login-p1")
+	})
+
+	t.Run("ChallengeModalCancelSMS", func(t *testing.T) {
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/public/manifest":
+				_, _ = io.WriteString(w, `{"code":0,"data":{}}`)
+			case "/passport/v1/public/authConfig":
+				_, _ = io.WriteString(w, `{"code":0,"data":{"isLogin":0,"csrfToken":"csrf1","antiReplayRand":"rand1","authServerInfoList":[{"authType":"auth/smsCheckCode","loginDomain":"example.com","authName":"SMS","authId":"1"}]}}`)
+			case "/passport/v1/public/sendSms":
+				_, _ = io.WriteString(w, `{"code":0,"data":{"tips":"sent","graphCheckCodeEnable":0}}`)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+		runCase(t, srv.URL, "btn-cancel-challenge")
+	})
 }

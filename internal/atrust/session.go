@@ -79,7 +79,8 @@ func Connect(ctx context.Context, settings Settings, ask func(context.Context, C
 	} else if len(settings.Resume) == 0 {
 		return nil, ErrSessionExpired
 	}
-	transport, err := underlay.New(underlay.Options{AutoDetect: tun.Supported()})
+	autoDetect := tun.Supported() && !isLoopbackHost(gateway.Hostname())
+	transport, err := underlay.New(underlay.Options{AutoDetect: autoDetect})
 	if err != nil {
 		return nil, errors.New("无法初始化网关网络连接")
 	}
@@ -419,6 +420,14 @@ func (s *Session) dial(ctx context.Context, target routing.Target, r resource) (
 }
 
 func (s *Session) Close() error {
-	s.client.Close()
-	return s.underlay.Close()
+	if s == nil {
+		return nil
+	}
+	if s.client != nil {
+		s.client.Close()
+	}
+	if s.underlay != nil {
+		return s.underlay.Close()
+	}
+	return nil
 }

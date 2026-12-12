@@ -145,6 +145,10 @@ func (s *Service) attemptLogin(ctx context.Context, profile store.Profile, curre
 		}
 		return s.ask(ctx, profile.ID, current, challenge)
 	})
+	if err != nil && session != nil {
+		_ = session.Close()
+		session = nil
+	}
 	s.mu.Lock()
 	if s.connections[profile.ID] != current || ctx.Err() != nil {
 		s.mu.Unlock()

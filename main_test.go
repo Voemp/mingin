@@ -3269,3 +3269,132 @@ func TestInAppUpdateTitlebarBadgeAndAboutButton(t *testing.T) {
 
 	assertCleanUI(t, tt)
 }
+
+func TestAutoLoginCancelHomeCardAndChallengeModal(t *testing.T) {
+	t.Run("HomeCardCancelDuringAutoLogin", func(t *testing.T) {
+		entered := make(chan struct{}, 1)
+		service, err := app.Open(filepath.Join(t.TempDir(), "config.json"), nil, func(ctx context.Context, _ atrust.Settings, _ func(context.Context, atrust.Challenge) (atrust.Answer, error)) (app.Session, error) {
+			select {
+			case entered <- struct{}{}:
+			default:
+			}
+			<-ctx.Done()
+			return nil, ctx.Err()
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer service.Close()
+
+		if err := service.SaveProfile(store.Profile{
+			ID:        "p1",
+			Name:      "总部内网",
+			Gateway:   "vpn1.example.com",
+			Method:    "auth/smsCheckCode",
+			Phone:     "13800138000",
+			AutoLogin: true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		service.StartAutoLogin()
+		select {
+		case <-entered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("自动登录未进入连接流程")
+		}
+
+		tt := ui.NewTester(workspace.View(service, network.DefaultSOCKSAddress, workspace.NetworkOptions{}), 1080, 700)
+		defer tt.Close()
+
+		waitUntil(t, tt, "home card shows cancel login button", func() bool {
+			return tt.HasText("正在登录") && tt.HasText("取消登录")
+		})
+		if err := tt.Click("取消登录 总部内网"); err != nil {
+			t.Fatal(err)
+		}
+		waitUntil(t, tt, "profile returns to offline after home cancel", func() bool {
+			st := service.State()
+			return len(st.Profiles) == 1 && st.Profiles[0].Status == app.Offline && tt.HasText("未连接") && tt.HasText("登录") && !tt.HasText("取消登录")
+		})
+		if !tt.HasText("0 / 1 在线") {
+			t.Fatalf("取消登录后首页状态文本异常：%v", tt.Texts())
+		}
+		assertCleanUI(t, tt)
+	})
+
+	t.Run("ChallengeModalCancelAndQueuedNext", func(t *testing.T) {
+		service, err := app.Open(filepath.Join(t.TempDir(), "config.json"), nil, func(ctx context.Context, settings atrust.Settings, ask func(context.Context, atrust.Challenge) (atrust.Answer, error)) (app.Session, error) {
+			if settings.Phone == "13800000001" {
+				_, err := ask(ctx, atrust.Challenge{
+					Kind:     "code",
+					CodeKind: "sms",
+					Message:  "节点1短信验证",
+				})
+				return nil, err
+			}
+			_, err := ask(ctx, atrust.Challenge{
+				Kind:     "code",
+				CodeKind: "totp",
+				Message:  "节点2动态口令",
+			})
+			return nil, err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer service.Close()
+
+		if err := service.SaveProfile(store.Profile{
+			ID:        "p1",
+			Name:      "节点1",
+			Gateway:   "vpn1.example.com",
+			Method:    "auth/smsCheckCode",
+			Phone:     "13800000001",
+			AutoLogin: true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := service.SaveProfile(store.Profile{
+			ID:        "p2",
+			Name:      "节点2",
+			Gateway:   "vpn2.example.com",
+			Method:    "auth/smsCheckCode",
+			Phone:     "13800000002",
+			AutoLogin: true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		service.StartAutoLogin()
+
+		tt := ui.NewTester(workspace.View(service, network.DefaultSOCKSAddress, workspace.NetworkOptions{}), 1080, 700)
+		defer tt.Close()
+
+		waitUntil(t, tt, "first auto-login challenge modal opened", func() bool {
+			return tt.HasText("短信验证码") && tt.HasText("节点1短信验证")
+		})
+		if err := tt.Click("取消登录"); err != nil {
+			t.Fatal(err)
+		}
+
+		waitUntil(t, tt, "p1 offline and p2 challenge surfaced", func() bool {
+			st := service.State()
+			return len(st.Profiles) == 2 && st.Profiles[0].Status == app.Offline && st.Profiles[0].Pending == nil &&
+				tt.HasText("动态口令 (TOTP)") && tt.HasText("节点2动态口令")
+		})
+
+		if err := tt.Click("取消登录"); err != nil {
+			t.Fatal(err)
+		}
+		waitUntil(t, tt, "both profiles offline and challenge modal closed", func() bool {
+			st := service.State()
+			return len(st.Profiles) == 2 &&
+				st.Profiles[0].Status == app.Offline &&
+				st.Profiles[1].Status == app.Offline &&
+				!tt.HasText("节点2动态口令") &&
+				!tt.HasText("节点1短信验证")
+		})
+		assertCleanUI(t, tt)
+	})
+}

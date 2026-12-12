@@ -117,3 +117,125 @@ func TestChallengeHandlerPreservesCodeKindAndDeviceMessage(t *testing.T) {
 		}
 	}
 }
+
+func TestConnectCanceledAndNilSessionClose(t *testing.T) {
+	var nilSession *Session
+	if err := nilSession.Close(); err != nil {
+		t.Fatalf("(*Session)(nil).Close() = %v, want nil", err)
+	}
+
+	t.Run("CancelWhileWaitingManifest", func(t *testing.T) {
+		arrived := make(chan struct{}, 1)
+		release := make(chan struct{})
+		server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case arrived <- struct{}{}:
+			default:
+			}
+			<-release
+		}))
+		defer server.Close()
+		defer close(release)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		type result struct {
+			sess *Session
+			err  error
+		}
+		done := make(chan result, 1)
+		go func() {
+			sess, err := Connect(ctx, Settings{
+				Gateway: server.URL,
+				Method:  "auth/smsCheckCode",
+				Phone:   "13800138000",
+				Domain:  "example.com",
+			}, nil)
+			done <- result{sess, err}
+		}()
+
+		select {
+		case <-arrived:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for manifest request")
+		}
+		cancel()
+
+		select {
+		case res := <-done:
+			if res.sess != nil {
+				_ = res.sess.Close()
+				t.Fatalf("expected nil session on cancel, got %+v", res.sess)
+			}
+			if res.err == nil {
+				t.Fatal("expected cancellation error")
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for Connect to abort")
+		}
+	})
+
+	t.Run("CancelWhileWaitingChallenge", func(t *testing.T) {
+		server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/public/manifest":
+				_, _ = io.WriteString(w, `{"code":0,"data":{}}`)
+			case "/passport/v1/public/authConfig":
+				_, _ = io.WriteString(w, `{"code":0,"data":{"isLogin":0,"csrfToken":"csrf1","antiReplayRand":"rand1","authServerInfoList":[{"authType":"auth/smsCheckCode","loginDomain":"example.com","authName":"SMS","authId":"1"}]}}`)
+			case "/passport/v1/public/sendSms":
+				_, _ = io.WriteString(w, `{"code":0,"data":{"tips":"sent","graphCheckCodeEnable":0}}`)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer server.Close()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		asked := make(chan struct{}, 1)
+		type result struct {
+			sess *Session
+			err  error
+		}
+		done := make(chan result, 1)
+		go func() {
+			sess, err := Connect(ctx, Settings{
+				Gateway: server.URL,
+				Method:  "auth/smsCheckCode",
+				Phone:   "13800138000",
+				Domain:  "example.com",
+			}, func(askCtx context.Context, ch Challenge) (Answer, error) {
+				select {
+				case asked <- struct{}{}:
+				default:
+				}
+				<-askCtx.Done()
+				return Answer{}, askCtx.Err()
+			})
+			done <- result{sess, err}
+		}()
+
+		select {
+		case <-asked:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for challenge prompt")
+		}
+		cancel()
+
+		select {
+		case res := <-done:
+			if res.sess != nil {
+				_ = res.sess.Close()
+				t.Fatalf("expected nil session on cancel, got %+v", res.sess)
+			}
+			if res.err == nil {
+				t.Fatal("expected cancellation error")
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for Connect to abort")
+		}
+	})
+}

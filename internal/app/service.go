@@ -116,7 +116,11 @@ func Open(path string, secrets Secrets, connect Connector) (*Service, error) {
 	}
 	if connect == nil {
 		connect = func(ctx context.Context, settings atrust.Settings, ask func(context.Context, atrust.Challenge) (atrust.Answer, error)) (Session, error) {
-			return atrust.Connect(ctx, settings, ask)
+			session, err := atrust.Connect(ctx, settings, ask)
+			if session == nil {
+				return nil, err
+			}
+			return session, err
 		}
 	}
 	s := &Service{
