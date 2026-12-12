@@ -20,9 +20,11 @@ import (
 	"nelan/internal/platform"
 	"nelan/internal/tun"
 	"nelan/internal/ui"
+	"nelan/internal/updater"
 )
 
 func main() {
+	updater.CleanupOldBinaries()
 	logger := log.New(os.Stderr, "nelan: ", log.LstdFlags)
 	// zju-connect writes raw gateway errors to the standard logger.
 	log.SetOutput(io.Discard)
@@ -107,11 +109,28 @@ func main() {
 
 	ctrl := &workspace.Controller{}
 	options.Controller = ctrl
-	quitting := false
+	var quitting atomic.Bool
 	options.OnConfirmQuit = func() {
-		quitting = true
+		quitting.Store(true)
 		mygo.App.Quit()
 	}
+
+	appVersion := strings.TrimSpace(mygo.App.Version())
+	if appVersion == "" {
+		appVersion = updater.DefaultVersion
+	}
+	updateMgr := updater.NewManager(updater.Options{
+		CurrentVersion: appVersion,
+		DownloadDir:    appDir,
+		OnExitForUpdate: func() {
+			quitting.Store(true)
+			mygo.App.Quit()
+		},
+		Logger: func(level, msg string) {
+			service.Log(app.LogLevel(level), msg)
+		},
+	})
+	options.Updater = updateMgr
 
 	var win *mygo.Window
 	var tray *mygo.Tray
@@ -131,14 +150,14 @@ func main() {
 	// Keep process alive when the main window is hidden to the system tray.
 	mygo.App.OnWindowAllClosed(func() {})
 	mygo.App.OnBeforeQuit(func(e *mygo.QuitEvent) {
-		if !quitting && !e.SessionEnding {
+		if !quitting.Load() && !e.SessionEnding {
 			e.PreventDefault()
 			showMainWindow()
 			ctrl.RequestQuit()
 		}
 	})
 	mygo.App.OnQuitCanceled(func() {
-		quitting = false
+		quitting.Store(false)
 	})
 	mygo.App.OnQuit(func() {
 		cancelTray()
@@ -178,7 +197,7 @@ func main() {
 			}
 		}
 		win.OnClose(func(e *mygo.CloseEvent) {
-			if !quitting {
+			if !quitting.Load() {
 				e.PreventDefault()
 				win.Hide()
 			}
@@ -301,6 +320,9 @@ func main() {
 		})
 
 		service.StartAutoLogin()
+		if os.Getenv("NELAN_DISABLE_AUTO_UPDATE") != "1" {
+			go updateMgr.CheckSilent(trayCtx)
+		}
 	})
 
 	if err := mygo.App.Run(); err != nil {

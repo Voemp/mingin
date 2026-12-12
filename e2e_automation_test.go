@@ -379,6 +379,7 @@ func TestE2EAutomationLiveWindow(t *testing.T) {
 	cmd.Env = append(os.Environ(),
 		"MYGO_AUTOMATION="+sockPath,
 		"NELAN_CONFIG_DIR="+cfgDir,
+		"NELAN_DISABLE_AUTO_UPDATE=1",
 	)
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("启动 %s 失败：%v", binPath, err)

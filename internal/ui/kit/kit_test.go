@@ -29,7 +29,7 @@ func TestIconsAndThemeLightDark(t *testing.T) {
 		IconTrash, IconPower, IconLogOut, IconShield,
 		IconGlobe, IconServer, IconExternalLink, IconClose,
 		IconChevronDown, IconAlert, IconCheckCircle, IconInfo,
-		IconBell, IconKey, IconTerminal,
+		IconBell, IconKey, IconTerminal, IconDownload,
 	}
 	for i, ic := range icons {
 		if ic == nil {

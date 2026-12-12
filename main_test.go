@@ -3,6 +3,9 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"image"
@@ -10,12 +13,15 @@ import (
 	"image/png"
 	"math"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -28,6 +34,7 @@ import (
 	"nelan/internal/store"
 	"nelan/internal/tun"
 	"nelan/internal/ui"
+	"nelan/internal/updater"
 )
 
 type memSecrets struct {
@@ -684,15 +691,14 @@ func TestSettingsPageSOCKSManagerAndAbout(t *testing.T) {
 		t.Fatalf("SOCKSManager 地址 = %q, want %q", socksMgr.Address(), wantAddr)
 	}
 
-	// Scroll down to About card, test Export Config JSON, then open repo URL
+	// Scroll down to About card, verify Export Config is gone and Check Update is shown, then open repo URL
 	tt.Scroll(ui.Point{X: 600, Y: 400}, 0, 500)
 	tt.Frame()
-	if err := tt.Click("导出配置"); err != nil {
-		t.Fatal(err)
+	if tt.HasText("导出配置") {
+		t.Fatalf("设置关于区域不应再显示「导出配置」按钮：%v", tt.Texts())
 	}
-	tt.Advance(50 * time.Millisecond)
-	if exported := tt.Clipboard(); exported == "" || !tt.HasText("已复制配置 JSON（不含密码）") {
-		t.Fatalf("导出配置 JSON 失败：clipboard=%q, texts=%v", exported, tt.Texts())
+	if !tt.HasText("检查更新") {
+		t.Fatalf("设置关于区域缺少「检查更新」按钮：%v", tt.Texts())
 	}
 	if err := tt.Click("访问开源仓库"); err != nil {
 		t.Fatal(err)
@@ -1491,11 +1497,11 @@ func TestPageHeadersAligned(t *testing.T) {
 				checkCtrl(ctrl)
 			}
 			if pg.nav == "设置" {
-				if r, ok := tt.Find("导出配置"); !ok || r.Y+r.H > mainCard.Y+mainCard.H {
+				if r, ok := tt.Find("检查更新"); !ok || r.Y+r.H > mainCard.Y+mainCard.H {
 					tt.Scroll(ui.Point{X: mainCard.X + mainCard.W/2, Y: mainCard.Y + mainCard.H/2}, 0, 500)
 					tt.Frame()
 				}
-				checkCtrl("导出配置")
+				checkCtrl("检查更新")
 			}
 		}
 	}
@@ -2690,6 +2696,168 @@ func TestAutoLoginRaceAndQueuedProfileChallengeModal(t *testing.T) {
 
 	if got1, got2 := <-p1Answer, <-p2Answer; got1 != "111222" || got2 != "333444" {
 		t.Fatalf("answers = (%q, %q), want (111222, 333444)", got1, got2)
+	}
+
+	assertCleanUI(t, tt)
+}
+
+func TestInAppUpdateTitlebarBadgeAndAboutButton(t *testing.T) {
+	service, err := app.Open(filepath.Join(t.TempDir(), "config.json"), nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+
+	assetName := "nelan-9.9.0-windows-amd64.zip"
+	part1 := bytes.Repeat([]byte("A"), 32*1024)
+	part2 := bytes.Repeat([]byte("B"), 32*1024)
+	fullPayload := append(slices.Clone(part1), part2...)
+	sum := sha256.Sum256(fullPayload)
+	hexSum := hex.EncodeToString(sum[:])
+
+	firstChunkSent := make(chan struct{})
+	continueDownload := make(chan struct{})
+	var closeFirstOnce sync.Once
+
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/releases/latest":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"tag_name": "v9.9.0",
+				"html_url": "https://github.com/Voemp/nelan/releases/tag/v9.9.0",
+				"body":     "Mock release v9.9.0",
+				"assets": []map[string]any{
+					{
+						"name":                 assetName,
+						"size":                 len(fullPayload),
+						"browser_download_url": srv.URL + "/assets/" + assetName,
+					},
+					{
+						"name":                 "SHA256SUMS.txt",
+						"size":                 128,
+						"browser_download_url": srv.URL + "/assets/SHA256SUMS.txt",
+					},
+				},
+			})
+		case "/assets/" + assetName:
+			w.Header().Set("Content-Length", strconv.Itoa(len(fullPayload)))
+			_, _ = w.Write(part1)
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			closeFirstOnce.Do(func() { close(firstChunkSent) })
+			select {
+			case <-continueDownload:
+			case <-time.After(5 * time.Second):
+			}
+			_, _ = w.Write(part2)
+		case "/assets/SHA256SUMS.txt":
+			_, _ = fmt.Fprintf(w, "%s  %s\n", hexSum, assetName)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	var appliedPath, appliedName string
+	var applyCalled, exitCalled atomic.Bool
+	mgr := updater.NewManager(updater.Options{
+		CurrentVersion: "0.1.0",
+		DownloadDir:    t.TempDir(),
+		ReleaseURL:     srv.URL + "/releases/latest",
+		GOOS:           "windows",
+		GOARCH:         "amd64",
+		DirWritable:    func() bool { return true },
+		ApplyFunc: func(_ context.Context, assetPath, name string) error {
+			appliedPath = assetPath
+			appliedName = name
+			applyCalled.Store(true)
+			return nil
+		},
+		OnExitForUpdate: func() {
+			exitCalled.Store(true)
+		},
+	})
+
+	tt := ui.NewTester(workspace.View(service, network.DefaultSOCKSAddress, workspace.NetworkOptions{
+		Updater: mgr,
+	}), 1080, 700)
+	defer tt.Close()
+
+	// 1. Titlebar badge is hidden initially; Settings About shows "检查更新" and no "导出配置".
+	if tt.HasText("发现新版本") {
+		t.Fatalf("初始状态不应显示标题栏更新提示：%v", tt.Texts())
+	}
+	if err := tt.Click("设置"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	tt.Scroll(ui.Point{X: 600, Y: 400}, 0, 500)
+	tt.Frame()
+	if tt.HasText("导出配置") {
+		t.Fatalf("设置关于卡片不应再存在「导出配置」：%v", tt.Texts())
+	}
+	if !tt.HasText("检查更新") {
+		t.Fatalf("设置关于卡片缺少「检查更新」按钮：%v", tt.Texts())
+	}
+
+	// 2. Click "检查更新" -> wait for StatusAvailable -> titlebar badge appears and About button morphs.
+	if err := tt.Click("检查更新"); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, tt, "update available on badge and about button", func() bool {
+		return tt.HasText("发现新版本 v9.9.0 · 点击下载") && tt.HasText("下载更新 v9.9.0")
+	})
+
+	// Verify macOS traffic lights clearance on titlebar badge.
+	tt.SetTitleBar(ui.TitleBar{Height: 32, Left: 68, Bottom: 22})
+	tt.Frame()
+	if badgeRect, ok := tt.Find("发现新版本 v9.9.0 · 点击下载"); !ok || badgeRect.X < 76 {
+		t.Fatalf("macOS 下标题栏更新 badge 应避开红绿灯 (X >= 76): ok=%v rect=%+v", ok, badgeRect)
+	}
+	tt.SetTitleBar(ui.TitleBar{})
+	tt.Frame()
+
+	// 3. Click titlebar badge to start download -> observe live progress on BOTH badge and About button.
+	if err := tt.Click("发现新版本 v9.9.0 · 点击下载"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-firstChunkSent:
+	case <-time.After(3 * time.Second):
+		t.Fatal("等待服务器发送首个下载分片超时")
+	}
+
+	hasTextPrefix := func(prefix string) bool {
+		for _, txt := range tt.Texts() {
+			if strings.HasPrefix(txt, prefix) && strings.HasSuffix(txt, "%") {
+				return true
+			}
+		}
+		return false
+	}
+	waitUntil(t, tt, "downloading progress visible on badge and button", func() bool {
+		return hasTextPrefix("正在下载更新 ") && hasTextPrefix("下载中 ")
+	})
+	tt.Advance(50 * time.Millisecond)
+
+	// Let download finish -> StatusReady.
+	close(continueDownload)
+	waitUntil(t, tt, "update ready on badge and about button", func() bool {
+		return tt.HasText("更新已就绪 · 点击安装重启") && tt.HasText("安装并重启")
+	})
+
+	// 4. Click titlebar badge -> ApplyFunc and OnExitForUpdate invoked.
+	if err := tt.Click("更新已就绪 · 点击安装重启"); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, tt, "apply and exit hooks invoked", func() bool {
+		return applyCalled.Load() && exitCalled.Load()
+	})
+	if appliedPath == "" || appliedName != assetName {
+		t.Fatalf("ApplyFunc 参数异常：path=%q name=%q", appliedPath, appliedName)
 	}
 
 	assertCleanUI(t, tt)

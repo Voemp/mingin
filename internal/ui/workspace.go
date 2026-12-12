@@ -19,6 +19,7 @@ import (
 	"nelan/internal/routing"
 	"nelan/internal/store"
 	"nelan/internal/ui/kit"
+	"nelan/internal/updater"
 )
 
 // PageID identifies a top-level page inside the main floating card.
@@ -94,6 +95,40 @@ var (
 		}
 		return out
 	}()
+
+	updateBadgeBaseStyle = style.Of(
+		style.Direction(style.Horizontal),
+		style.Align(style.Center),
+		style.Justify(style.Center),
+		style.Gap(5),
+		style.Height(22),
+		style.Padding(0, 10),
+		style.Radius(999),
+		style.BorderWidth(1),
+		style.FontSize(11.5),
+		style.FontWeight(style.Medium),
+		style.NoShrink(true),
+		style.Overflow(style.Clip),
+		style.Cursor(style.CursorPointer),
+		style.Disabled(style.Cursor(style.CursorDefault)),
+		kit.PressTransition,
+	)
+
+	updateBadgeAccentStyle = style.Of(
+		style.Background(kit.Tokens.AccentSoft),
+		style.BorderColor(kit.Tokens.AccentBorder),
+		style.TextColor(kit.Tokens.AccentFg),
+		style.Hover(style.Background(kit.Tokens.AccentSoftHover)),
+		style.Pressed(style.Scale(0.97)),
+	)
+
+	updateBadgeReadyStyle = style.Of(
+		style.Background(kit.Tokens.SuccessSoft),
+		style.BorderColor(kit.Tokens.Success.Alpha(0.32)),
+		style.TextColor(kit.Tokens.Success),
+		style.Hover(style.Background(kit.Tokens.SuccessSoft)),
+		style.Pressed(style.Scale(0.97)),
+	)
 )
 
 // Controller exposes thread-safe UI actions so main.go (tray, window close,
@@ -185,6 +220,7 @@ type NetworkOptions struct {
 	Proxy         *app.ProxyMode
 	TUN           *app.TunMode
 	SOCKS         *app.SOCKSManager
+	Updater       *updater.Manager
 	StartupError  string
 	Controller    *Controller
 	OnConfirmQuit func()
@@ -199,9 +235,10 @@ type workspace struct {
 	sidebarCollapsed *ui.Signal[bool]
 	titleBar         ui.Reader[ui.TitleBar]
 
-	state *ui.Signal[app.State]
-	stats *ui.Signal[app.TrafficStats]
-	logs  *ui.Signal[[]app.LogEntry]
+	state       *ui.Signal[app.State]
+	stats       *ui.Signal[app.TrafficStats]
+	logs        *ui.Signal[[]app.LogEntry]
+	updateState *ui.Signal[updater.State]
 
 	busy    *ui.Signal[bool]
 	proxyOn *ui.Signal[bool]
@@ -253,6 +290,15 @@ func View(service *app.Service, socks string, options NetworkOptions) func() {
 		ui.OnCleanup(unsubState)
 		ui.OnCleanup(unsubLogs)
 
+		var updateCh <-chan struct{}
+		var unsubUpdate func()
+		initialUpdate := updater.State{CurrentVersion: updater.DefaultVersion, Status: updater.StatusIdle}
+		if options.Updater != nil {
+			updateCh, unsubUpdate = options.Updater.Subscribe()
+			ui.OnCleanup(unsubUpdate)
+			initialUpdate = options.Updater.State()
+		}
+
 		state := service.State()
 		logEntries := service.Logs().Entries()
 		initialTab := pickDefaultAppsTab(state, "")
@@ -282,9 +328,10 @@ func View(service *app.Service, socks string, options NetworkOptions) func() {
 			activePage:       ui.NewSignal(PageHome),
 			sidebarCollapsed: ui.NewSignal(false),
 
-			state: ui.NewSignalFunc(state, nil),
-			stats: ui.NewSignal(state.Stats),
-			logs:  ui.NewSignalFunc(logEntries, nil),
+			state:       ui.NewSignalFunc(state, nil),
+			stats:       ui.NewSignal(state.Stats),
+			logs:        ui.NewSignalFunc(logEntries, nil),
+			updateState: ui.NewSignal(initialUpdate),
 
 			busy:    ui.NewSignal(false),
 			proxyOn: ui.NewSignal(options.Proxy != nil && options.Proxy.Active()),
@@ -358,7 +405,7 @@ func View(service *app.Service, socks string, options NetworkOptions) func() {
 			ui.OnCleanup(options.Controller.unbind)
 		}
 
-		go w.watchBackend(c, ctx, stateCh, unsubState, logCh, unsubLogs)
+		go w.watchBackend(c, ctx, stateCh, unsubState, logCh, unsubLogs, updateCh, unsubUpdate)
 
 		w.render()
 	}
@@ -371,9 +418,14 @@ func (w *workspace) watchBackend(
 	unsubState func(),
 	logCh <-chan struct{},
 	unsubLogs func(),
+	updateCh <-chan struct{},
+	unsubUpdate func(),
 ) {
 	defer unsubState()
 	defer unsubLogs()
+	if unsubUpdate != nil {
+		defer unsubUpdate()
+	}
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	lastStats := w.stats.Peek()
@@ -399,6 +451,16 @@ func (w *workspace) watchBackend(
 					w.logs.Set(entries)
 				}
 			})
+		case <-updateCh:
+			next := w.options.Updater.State()
+			c.Post(func() {
+				if ctx.Err() != nil {
+					return
+				}
+				prev := w.updateState.Peek()
+				w.updateState.Set(next)
+				w.handleUpdateTransition(prev, next, c)
+			})
 		case <-ticker.C:
 			cur := w.service.Stats()
 			if cur != lastStats {
@@ -412,6 +474,19 @@ func (w *workspace) watchBackend(
 		case <-ctx.Done():
 			return
 		}
+	}
+}
+
+func (w *workspace) handleUpdateTransition(prev, next updater.State, c *ui.Context) {
+	switch {
+	case next.Status == updater.StatusAvailable && prev.Status != updater.StatusAvailable:
+		kit.ToastInfo(c, "发现新版本 v"+next.LatestVersion+"，点击左上角更新提示或在设置中下载")
+	case next.Status == updater.StatusReady && prev.Status != updater.StatusReady:
+		kit.ToastSuccess(c, "新版本 v"+next.LatestVersion+" 已下载完成，点击即可安装并重启")
+	case !next.LastCheckSilent && next.Status == updater.StatusUpToDate && prev.Status != updater.StatusUpToDate:
+		kit.ToastSuccess(c, "当前已是最新版本")
+	case !next.LastCheckSilent && next.Status == updater.StatusError && next.Error != "" && (prev.Status != updater.StatusError || prev.Error != next.Error):
+		kit.ToastError(c, next.Error)
 	}
 }
 
@@ -556,21 +631,38 @@ func (w *workspace) render() {
 	})
 	ui.Shortcut(ui.Cmd, ui.KeyF, w.focusActiveSearch)
 
+	hasTitlebarUpdate := func() bool {
+		return shouldShowUpdateBadge(w.updateState.Get())
+	}
+
 	ui.Column().Style(
 		style.Width(style.Fill),
 		style.Height(style.Fill),
 		style.Background(kit.Tokens.WindowBg),
 	).Children(func() {
-		ui.Box().Key("window-titlebar").DragWindow().Style(
+		ui.Row().Key("window-titlebar").DragWindow().Style(
 			style.Width(style.Fill),
+			style.Align(style.Center),
 			style.NoShrink(true),
-			style.Height(func() float32 {
-				if h := w.titleBar.Get().Height; h > 0 {
-					return h
+			style.Dynamic(func() style.Attr {
+				b := w.titleBar.Get()
+				h := b.Height
+				if hasTitlebarUpdate() {
+					h = max(h, 32)
+				} else if h <= 0 {
+					h = 12
 				}
-				return 12
+				return style.Of(
+					style.Height(h),
+					style.PaddingLeft(max(b.Left+8, 12)),
+					style.PaddingRight(max(b.Right+8, 12)),
+				)
 			}),
-		)
+		).Children(func() {
+			ui.Show(hasTitlebarUpdate, func() {
+				w.renderTitlebarUpdateBadge(c)
+			})
+		})
 
 		ui.Row().Style(
 			style.Width(style.Fill),
@@ -893,6 +985,156 @@ func formatConflictCandidates(state app.State, conflict *routing.Conflict) []str
 		}
 	}
 	return out
+}
+
+func shouldShowUpdateBadge(st updater.State) bool {
+	switch st.Status {
+	case updater.StatusAvailable, updater.StatusDownloading, updater.StatusReady, updater.StatusInstalling:
+		return st.LatestVersion != ""
+	case updater.StatusError:
+		return st.LatestVersion != ""
+	default:
+		return false
+	}
+}
+
+func clampPercent(p float32) int {
+	pct := int(p * 100)
+	if pct < 0 {
+		return 0
+	}
+	if pct > 100 {
+		return 100
+	}
+	return pct
+}
+
+func (w *workspace) startCheckUpdate(_ *ui.Context) {
+	if w.options.Updater == nil {
+		return
+	}
+	go func() {
+		_ = w.options.Updater.Check(w.ctx)
+	}()
+}
+
+func (w *workspace) startDownloadUpdate(_ *ui.Context) {
+	if w.options.Updater == nil {
+		return
+	}
+	go func() {
+		_ = w.options.Updater.Download(w.ctx)
+	}()
+}
+
+func (w *workspace) startInstallUpdate(_ *ui.Context) {
+	if w.options.Updater == nil {
+		return
+	}
+	go func() {
+		_ = w.options.Updater.InstallAndRestart(w.ctx)
+	}()
+}
+
+func (w *workspace) handleUpdateAction(c *ui.Context) {
+	st := w.updateState.Peek()
+	switch st.Status {
+	case updater.StatusReady:
+		w.startInstallUpdate(c)
+	case updater.StatusAvailable:
+		w.startDownloadUpdate(c)
+	case updater.StatusError:
+		if st.DownloadedPath != "" {
+			w.startInstallUpdate(c)
+		} else if st.AssetURL != "" {
+			w.startDownloadUpdate(c)
+		} else {
+			w.startCheckUpdate(c)
+		}
+	}
+}
+
+func (w *workspace) renderTitlebarUpdateBadge(c *ui.Context) {
+	badgeLabel := func() string {
+		st := w.updateState.Get()
+		switch st.Status {
+		case updater.StatusDownloading:
+			return fmt.Sprintf("正在下载更新 %d%%", clampPercent(st.Progress))
+		case updater.StatusReady:
+			return "更新已就绪 · 点击安装重启"
+		case updater.StatusInstalling:
+			return "正在安装更新…"
+		case updater.StatusError:
+			if st.DownloadedPath != "" {
+				return "更新已就绪 · 点击安装重启"
+			}
+			return "发现新版本 v" + st.LatestVersion + " · 点击下载"
+		default:
+			return "发现新版本 v" + st.LatestVersion + " · 点击下载"
+		}
+	}
+
+	isReadyLook := func() bool {
+		st := w.updateState.Get()
+		return st.Status == updater.StatusReady || st.Status == updater.StatusInstalling || (st.Status == updater.StatusError && st.DownloadedPath != "")
+	}
+
+	badge := ui.ButtonBase().
+		Key("titlebar-update-badge").
+		Role(ui.RoleButton).
+		Label(badgeLabel).
+		Disabled(func() bool {
+			st := w.updateState.Get().Status
+			return st == updater.StatusDownloading || st == updater.StatusInstalling
+		}).
+		BaseStyle(updateBadgeBaseStyle).
+		Style(style.Dynamic(func() style.Attr {
+			if isReadyLook() {
+				return updateBadgeReadyStyle
+			}
+			return updateBadgeAccentStyle
+		})).
+		OnClick(func() {
+			w.handleUpdateAction(c)
+		})
+
+	ui.Watch(func() updater.State { return w.updateState.Get() }, func(_, _ updater.State) {
+		badge.Repaint()
+	})
+	badge.Draw(func(p *ui.Painter, r ui.Rect) {
+		st := w.updateState.Peek()
+		if st.Status != updater.StatusDownloading {
+			return
+		}
+		prog := st.Progress
+		if prog <= 0 {
+			return
+		}
+		if prog > 1 {
+			prog = 1
+		}
+		fillW := r.W * prog
+		if fillW <= 0 {
+			return
+		}
+		p.Clip(r, r.H/2, func() {
+			p.Fill(ui.Rect{X: r.X, Y: r.Y, W: fillW, H: r.H}, kit.Tokens.AccentBorder, 0)
+		})
+	})
+
+	badge.Children(func() {
+		ui.Icon(func() *ui.SVG {
+			if isReadyLook() {
+				return kit.IconRefresh
+			}
+			return kit.IconDownload
+		}).Style(style.Size(12), style.NoShrink(true))
+		ui.Text(badgeLabel).Style(
+			style.FontFeatures("tnum"),
+			style.SingleLine(true),
+			style.NoWrap(true),
+		)
+	})
 }
 
 func formatMethodSummary(p store.Profile) string {
