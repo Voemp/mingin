@@ -257,6 +257,136 @@ func TestSelectAndSelectDynamic(t *testing.T) {
 	assertCleanReactiveGraph(t, tt)
 }
 
+func TestSelectMenuHighlightFollowsHoverAndCheckmarkStaysPinned(t *testing.T) {
+	selected := ui.NewSignal("Option A")
+	options := []string{"Option A", "Option B", "Option C"}
+	theme := LightTheme()
+	cardBg := theme.Resolve(Tokens.CardBg)
+	highlightBg := theme.Resolve(Tokens.AccentSoft)
+
+	tt := ui.NewTester(func() {
+		ui.Current().SetTheme(theme)
+		ui.Column().Style(style.Background(Tokens.WindowBg), style.Padding(16), style.Gap(12)).Children(func() {
+			Select(selected, options, WithAriaLabel("Choice"))
+		})
+	}, 420, 320)
+
+	absDiff := func(a, b uint8) int {
+		if a > b {
+			return int(a - b)
+		}
+		return int(b - a)
+	}
+	closeColor := func(gotR, gotG, gotB uint8, want style.Color) bool {
+		return absDiff(gotR, want.R) <= 4 && absDiff(gotG, want.G) <= 4 && absDiff(gotB, want.B) <= 4
+	}
+	inspectOption := func(opt string) (highlighted bool, hasCheck bool, bgR, bgG, bgB uint8, inkCount int) {
+		t.Helper()
+		r, ok := tt.Find(opt)
+		if !ok || r.W <= 0 || r.H <= 0 {
+			t.Fatalf("tt.Find(%q) = (%+v, %v), want valid bounds", opt, r, ok)
+		}
+		img := tt.Image()
+		// Sample background near the right padding edge inside the option pill.
+		bgX := int(r.X + r.W - 6)
+		bgY := int(r.Y + r.H/2)
+		px := img.RGBAAt(bgX, bgY)
+		bgR, bgG, bgB = px.R, px.G, px.B
+		isHi := closeColor(px.R, px.G, px.B, highlightBg)
+		isDef := closeColor(px.R, px.G, px.B, cardBg)
+		if !isHi && !isDef {
+			t.Fatalf("option %q bg pixel at (%d,%d) = rgb(%d,%d,%d), want highlight=%v or default=%v",
+				opt, bgX, bgY, px.R, px.G, px.B, highlightBg, cardBg)
+		}
+		highlighted = isHi
+
+		// Scan the leading 14x14 checkmark slot (left padding is 10 DIPs).
+		x0 := int(r.X) + 10
+		y0 := int(r.Y+r.H/2) - 7
+		for y := y0; y < y0+14; y++ {
+			for x := x0; x < x0+14; x++ {
+				sp := img.RGBAAt(x, y)
+				if absDiff(sp.R, bgR)+absDiff(sp.G, bgG)+absDiff(sp.B, bgB) > 40 {
+					inkCount++
+				}
+			}
+		}
+		hasCheck = inkCount >= 8
+		return highlighted, hasCheck, bgR, bgG, bgB, inkCount
+	}
+	assertMenuState := func(step, wantHi, wantCheck string) {
+		t.Helper()
+		for _, opt := range options {
+			hi, chk, r, g, b, ink := inspectOption(opt)
+			if hi != (opt == wantHi) {
+				t.Fatalf("%s: option %q highlighted=%v (rgb=%d,%d,%d), want %v (active=%q)",
+					step, opt, hi, r, g, b, opt == wantHi, wantHi)
+			}
+			if chk != (opt == wantCheck) {
+				t.Fatalf("%s: option %q hasCheckmark=%v (ink=%d), want %v (selected=%q)",
+					step, opt, chk, ink, opt == wantCheck, wantCheck)
+			}
+		}
+	}
+
+	if err := tt.Click("Choice"); err != nil {
+		t.Fatalf("open Select: %v", err)
+	}
+	tt.Advance(220 * time.Millisecond)
+	assertMenuState("initial open", "Option A", "Option A")
+
+	if err := tt.Hover("Option B"); err != nil {
+		t.Fatalf("hover Option B: %v", err)
+	}
+	tt.Advance(220 * time.Millisecond)
+	assertMenuState("hover Option B", "Option B", "Option A")
+
+	if err := tt.Hover("Option C"); err != nil {
+		t.Fatalf("hover Option C: %v", err)
+	}
+	tt.Advance(220 * time.Millisecond)
+	assertMenuState("hover Option C", "Option C", "Option A")
+
+	// Keyboard navigation moves highlight cleanly without moving the checkmark.
+	tt.Key(0, ui.KeyUp)
+	tt.Advance(220 * time.Millisecond)
+	assertMenuState("KeyUp to Option B", "Option B", "Option A")
+
+	tt.Key(0, ui.KeyDown)
+	tt.Advance(220 * time.Millisecond)
+	assertMenuState("KeyDown to Option C", "Option C", "Option A")
+
+	// Clicking Option C selects it and closes the popup.
+	if err := tt.Click("Option C"); err != nil {
+		t.Fatalf("click Option C: %v", err)
+	}
+	tt.Advance(220 * time.Millisecond)
+	if selected.Peek() != "Option C" {
+		t.Fatalf("selected = %q, want Option C", selected.Peek())
+	}
+	if tt.HasText("Option B") {
+		t.Fatalf("expected popup to close after clicking Option C, texts=%v", tt.Texts())
+	}
+
+	// Re-opening starts with Option C both highlighted and checked, Escape closes cleanly.
+	if err := tt.Click("Choice"); err != nil {
+		t.Fatalf("re-open Select: %v", err)
+	}
+	tt.Advance(220 * time.Millisecond)
+	assertMenuState("re-open on Option C", "Option C", "Option C")
+
+	tt.Key(0, ui.KeyEscape)
+	tt.Advance(220 * time.Millisecond)
+	if tt.HasText("Option B") {
+		t.Fatalf("expected popup to close on Escape, texts=%v", tt.Texts())
+	}
+	if selected.Peek() != "Option C" {
+		t.Fatalf("selected after Escape = %q, want Option C", selected.Peek())
+	}
+
+	assertCleanReactiveGraph(t, tt)
+}
+
 func TestTabsSelectionAnimationAndDynamicChanges(t *testing.T) {
 	selected := ui.NewSignal("a")
 	items := ui.NewSignalFunc([]TabItem{

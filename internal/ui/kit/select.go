@@ -89,9 +89,7 @@ var (
 		style.Radius(8),
 		style.Cursor(style.CursorPointer),
 		style.TextColor(Tokens.TextPrimary),
-		style.Hover(style.Background(Tokens.SubCardHover)),
-		style.Focused(style.Background(Tokens.SubCardHover)),
-		style.Checked(style.Background(Tokens.AccentSoft), style.TextColor(Tokens.AccentFg), style.FontWeight(style.Medium)),
+		style.Checked(style.FontWeight(style.Medium)),
 		HoverTransition,
 	)
 
@@ -163,6 +161,7 @@ func buildSelect(selected *ui.Signal[string], options func() []string, opts ...S
 		}
 		for _, opt := range list {
 			item := sel.Item(opt).Label(opt).BaseStyle(selectOptionStyle)
+			item.Style(style.When(item.Focused, style.Background(Tokens.AccentSoft), style.TextColor(Tokens.AccentFg)))
 			item.Children(func() {
 				ui.Box().Style(style.Size(14, 14), style.Align(style.Center), style.Justify(style.Center), style.NoShrink(true)).Children(func() {
 					ui.Show(func() bool { return selected.Get() == opt }, func() {
