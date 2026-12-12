@@ -321,6 +321,210 @@ func TestTabsSelectionAnimationAndDynamicChanges(t *testing.T) {
 	assertCleanReactiveGraph(t, tt)
 }
 
+func TestTabsSelectionPreservesWidthAndRendersBold(t *testing.T) {
+	cases := []struct {
+		name      string
+		fullWidth bool
+		size      ButtonSize
+		items     []TabItem
+	}{
+		{
+			name:      "auto-width mixed CJK ASCII and badges",
+			fullWidth: false,
+			size:      SizeMD,
+			items: []TabItem{
+				{ID: "yaml", Label: "YAML 覆写"},
+				{ID: "js", Label: "JS 脚本", Badge: "2"},
+				{ID: "rules", Label: "规则集"},
+				{ID: "overview", Label: "Overview"},
+				{ID: "settings", Label: "Settings", Badge: "9+"},
+			},
+		},
+		{
+			name:      "full-width mixed CJK ASCII and badges",
+			fullWidth: true,
+			size:      SizeMD,
+			items: []TabItem{
+				{ID: "overview", Label: "Overview"},
+				{ID: "yaml", Label: "YAML 覆写", Badge: "3"},
+				{ID: "js", Label: "JS 脚本"},
+				{ID: "settings", Label: "Settings"},
+			},
+		},
+		{
+			name:      "auto-width small size",
+			fullWidth: false,
+			size:      SizeSM,
+			items: []TabItem{
+				{ID: "rules", Label: "规则集"},
+				{ID: "yaml", Label: "YAML 覆写"},
+				{ID: "settings", Label: "Settings"},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			selected := ui.NewSignal(tc.items[0].ID)
+			items := ui.NewSignalFunc(tc.items, nil)
+
+			var opts []TabsOption
+			opts = append(opts, WithTabSize(tc.size), WithAriaLabel("Test Tabs"))
+			if tc.fullWidth {
+				opts = append(opts, WithFullWidth())
+			}
+
+			var c *ui.Context
+			tt := ui.NewTester(func() {
+				c = ui.Current()
+				c.SetTheme(LightTheme())
+				ui.Column().Style(style.Padding(16), style.Width(style.Fill)).Children(func() {
+					Tabs(selected, items.Get, opts...)
+				})
+			}, 720, 160)
+
+			// Verify accessibility tree contains only the expected RoleTab items without leaked sizer text.
+			var accessTabs []ui.AccessInfo
+			for _, a := range tt.AccessAll() {
+				if a.Role == ui.RoleTab {
+					accessTabs = append(accessTabs, a)
+				}
+			}
+			if len(accessTabs) != len(tc.items) {
+				t.Fatalf("RoleTab count = %d, want %d (all=%+v)", len(accessTabs), len(tc.items), tt.AccessAll())
+			}
+
+			trackInfo, ok := tt.AccessByRole(ui.RoleTabList, "")
+			if !ok {
+				t.Fatal("missing RoleTabList in accessibility tree")
+			}
+			baseTrack := trackInfo.Bounds
+			baseTabs := make(map[string]ui.Rect, len(tc.items))
+			baseFind := make(map[string]ui.Rect, len(tc.items))
+			for _, it := range tc.items {
+				info, ok := tt.AccessByRole(ui.RoleTab, it.Label)
+				if !ok {
+					t.Fatalf("missing RoleTab %q in accessibility tree", it.Label)
+				}
+				baseTabs[it.Label] = info.Bounds
+				fb, ok := tt.Find(it.Label)
+				if !ok {
+					t.Fatalf("tt.Find(%q) failed", it.Label)
+				}
+				baseFind[it.Label] = fb
+			}
+
+			// Measure normalized glyph ink coverage in the text-only region of tab[0] when selected vs unselected.
+			tabInkCoverage := func(bounds ui.Rect, selected bool) float64 {
+				img := tt.Image()
+				theme := LightTheme()
+				var bgCol, fgCol style.Color
+				if selected {
+					bgCol = theme.Resolve(Tokens.TabPillBg)
+					fgCol = theme.Resolve(Tokens.TextPrimary)
+				} else {
+					bgCol = theme.Resolve(Tokens.TabTrackBg)
+					fgCol = theme.Resolve(Tokens.TextMuted)
+				}
+				lum := func(r, g, b uint8) float64 {
+					return 0.2126*float64(r) + 0.7152*float64(g) + 0.0722*float64(b)
+				}
+				bgLum := lum(bgCol.R, bgCol.G, bgCol.B)
+				fgLum := lum(fgCol.R, fgCol.G, fgCol.B)
+				denom := bgLum - fgLum
+				if denom <= 0 {
+					t.Fatalf("unexpected luminance contrast: bg=%v fg=%v", bgLum, fgLum)
+				}
+				// Inset by 3px vertically/horizontally to skip pill border/shadow.
+				x0 := int(bounds.X) + 3
+				x1 := int(bounds.X+bounds.W) - 3
+				y0 := int(bounds.Y) + 3
+				y1 := int(bounds.Y+bounds.H) - 3
+				var sum float64
+				for y := y0; y < y1; y++ {
+					for x := x0; x < x1; x++ {
+						px := img.RGBAAt(x, y)
+						cov := (bgLum - lum(px.R, px.G, px.B)) / denom
+						if cov > 0.05 {
+							if cov > 1 {
+								cov = 1
+							}
+							sum += cov
+						}
+					}
+				}
+				return sum
+			}
+
+			// Move pointer away so hover state doesn't interfere with ink comparison.
+			tt.MoveTo(ui.Point{X: 2, Y: 2})
+			tt.Advance(240 * time.Millisecond)
+			firstLabel := tc.items[0].Label
+			selectedInk := tabInkCoverage(baseTabs[firstLabel], true)
+
+			// Click through every tab in reverse then back to first, asserting 0px bounds shift everywhere.
+			order := make([]TabItem, 0, len(tc.items))
+			for i := len(tc.items) - 1; i >= 0; i-- {
+				order = append(order, tc.items[i])
+			}
+			var unselectedInk float64
+			for _, active := range order {
+				if err := tt.Click(active.Label); err != nil {
+					t.Fatalf("click tab %q: %v", active.Label, err)
+				}
+				tt.MoveTo(ui.Point{X: 2, Y: 2})
+				tt.Advance(240 * time.Millisecond)
+
+				if selected.Peek() != active.ID {
+					t.Fatalf("after clicking %q: selected = %q, want %q", active.Label, selected.Peek(), active.ID)
+				}
+				if !tt.Checked(active.Label) {
+					t.Fatalf("after clicking %q: tt.Checked(%q) = false", active.Label, active.Label)
+				}
+
+				curTrack, ok := tt.AccessByRole(ui.RoleTabList, "")
+				if !ok {
+					t.Fatal("missing RoleTabList after tab switch")
+				}
+				if curTrack.Bounds != baseTrack {
+					t.Fatalf("after clicking %q: track bounds changed from %+v to %+v", active.Label, baseTrack, curTrack.Bounds)
+				}
+
+				for _, it := range tc.items {
+					info, ok := tt.AccessByRole(ui.RoleTab, it.Label)
+					if !ok {
+						t.Fatalf("missing RoleTab %q after clicking %q", it.Label, active.Label)
+					}
+					wantSel := it.ID == active.ID
+					if info.Selected != wantSel {
+						t.Fatalf("after clicking %q: RoleTab %q Selected=%v, want %v", active.Label, it.Label, info.Selected, wantSel)
+					}
+					if info.Bounds != baseTabs[it.Label] {
+						t.Fatalf("after clicking %q: tab %q bounds shifted from %+v to %+v", active.Label, it.Label, baseTabs[it.Label], info.Bounds)
+					}
+					fb, ok := tt.Find(it.Label)
+					if !ok {
+						t.Fatalf("tt.Find(%q) failed after clicking %q", it.Label, active.Label)
+					}
+					if fb != baseFind[it.Label] {
+						t.Fatalf("after clicking %q: tt.Find(%q) shifted from %+v to %+v", active.Label, it.Label, baseFind[it.Label], fb)
+					}
+				}
+
+				if active.ID != tc.items[0].ID && unselectedInk == 0 {
+					unselectedInk = tabInkCoverage(baseTabs[firstLabel], false)
+				}
+			}
+
+			if unselectedInk <= 0 || selectedInk <= unselectedInk {
+				t.Fatalf("expected selected tab %q to render bolder (more ink): selectedInk=%.2f unselectedInk=%.2f", firstLabel, selectedInk, unselectedInk)
+			}
+
+			assertCleanReactiveGraph(t, tt)
+		})
+	}
+}
+
 func TestTextFieldAndCheckbox(t *testing.T) {
 	val := ui.NewSignal("")
 	secret := ui.NewSignal("1234")

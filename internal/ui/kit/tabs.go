@@ -236,7 +236,18 @@ func Tabs(selected *ui.Signal[string], items func() []TabItem, opts ...TabsOptio
 				})
 
 				tab.Children(func() {
-					ui.Text(it.Label).Style(style.SingleLine(true), style.NoWrap(true))
+					ui.ZStack().Children(func() {
+						// Reserve the Semibold label box so bolding the selected tab never shifts widths.
+						ui.Text(it.Label).
+							AccessHidden(true).
+							Style(
+								style.FontWeight(style.Semibold),
+								style.SingleLine(true),
+								style.NoWrap(true),
+								style.Invisible(true),
+							)
+						ui.Text(it.Label).Style(style.SingleLine(true), style.NoWrap(true))
+					})
 					if it.Badge != "" {
 						ui.Box().BaseStyle(
 							style.Padding(1, 6),
