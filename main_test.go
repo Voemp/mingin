@@ -762,6 +762,147 @@ func TestAppsPageUniformHeightExpandAndSmoothSwitch(t *testing.T) {
 	assertCleanUI(t, tt)
 }
 
+func TestAppsListScrollbarEdgeAndPaddingGeometry(t *testing.T) {
+	const totalApps = 18
+	resources := make([]routing.Resource, 0, totalApps)
+	for i := 1; i <= totalApps; i++ {
+		id := fmt.Sprintf("app-%02d", i)
+		resources = append(resources, routing.Resource{
+			AppID:     id,
+			AppName:   fmt.Sprintf("企业应用 %02d", i),
+			Domain:    fmt.Sprintf("app%02d.corp.example.com", i),
+			FirstPort: 443,
+			LastPort:  443,
+			Protocol:  "tcp",
+		})
+	}
+
+	service, err := app.Open(filepath.Join(t.TempDir(), "config.json"), nil, func(_ context.Context, _ atrust.Settings, _ func(context.Context, atrust.Challenge) (atrust.Answer, error)) (app.Session, error) {
+		return &fakeSession{resources: resources}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+
+	_ = service.SaveProfile(store.Profile{ID: "p-corp", Name: "企业内网", Gateway: "vpn.corp.example.com", Method: "auth/psw", Username: "u1"})
+	if err := service.Connect("p-corp", "pw"); err != nil {
+		t.Fatal(err)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if st := service.State(); len(st.Profiles) > 0 && st.Profiles[0].Status == app.Online {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	tt := ui.NewTester(workspace.View(service, network.DefaultSOCKSAddress, workspace.NetworkOptions{}), 1080, 700)
+	defer tt.Close()
+
+	if err := tt.Click("应用"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+
+	mainCard, ok := tt.Find("main-card")
+	if !ok {
+		t.Fatal("未找到 main-card")
+	}
+	appsList, ok := tt.Find("应用列表")
+	if !ok {
+		t.Fatal("未找到 应用列表 (apps-list)")
+	}
+	searchInput, ok := tt.Find("搜索应用")
+	if !ok {
+		t.Fatal("未找到 搜索应用 (input-apps-search)")
+	}
+
+	// apps-list must span the full inner width of main-card (1px border on each side).
+	if got := math.Abs(float64(appsList.X - (mainCard.X + 1))); got > 1.5 {
+		t.Fatalf("apps-list 左边缘未贴合 main-card 内边缘: appsList=%+v mainCard=%+v diff=%.2f", appsList, mainCard, got)
+	}
+	appsListRight := appsList.X + appsList.W
+	mainInnerRight := mainCard.X + mainCard.W - 1
+	if got := math.Abs(float64(appsListRight - mainInnerRight)); got > 1.5 {
+		t.Fatalf("apps-list 右边缘未贴合 main-card 内边缘: appsListRight=%.2f mainInnerRight=%.2f diff=%.2f", appsListRight, mainInnerRight, got)
+	}
+
+	assertVisibleCardsGeometry := func(phase string) int {
+		t.Helper()
+		visible := 0
+		for i := 1; i <= totalApps; i++ {
+			id := fmt.Sprintf("app-%02d", i)
+			appName := fmt.Sprintf("企业应用 %02d", i)
+			card, found := tt.Find("app-card-" + id)
+			if !found || card.W <= 0 || card.H <= 0 {
+				continue
+			}
+			// Only check cards whose vertical bounds intersect the list viewport.
+			if card.Y+card.H <= appsList.Y || card.Y >= appsList.Y+appsList.H {
+				continue
+			}
+			visible++
+			if diff := math.Abs(float64(card.X - searchInput.X)); diff > 1.0 {
+				t.Fatalf("[%s] 卡片 %s 左边缘未与工具栏对齐: card.X=%.2f searchInput.X=%.2f", phase, id, card.X, searchInput.X)
+			}
+			if leftInset := card.X - appsList.X; math.Abs(float64(leftInset-24)) > 1.5 {
+				t.Fatalf("[%s] 卡片 %s 左侧内边距应为 24px: got=%.2f", phase, id, leftInset)
+			}
+			if rightClear := appsListRight - (card.X + card.W); rightClear < 22 {
+				t.Fatalf("[%s] 卡片 %s 右侧距 apps-list 右边缘不足 22px（可能被滚动条遮挡）: rightClear=%.2f card=%+v appsList=%+v", phase, id, rightClear, card, appsList)
+			}
+			sw, ok := tt.AccessByRole(ui.RoleSwitch, appName)
+			if !ok {
+				t.Fatalf("[%s] 未找到卡片 %s 的开关 %q", phase, id, appName)
+			}
+			if swClear := appsListRight - (sw.Bounds.X + sw.Bounds.W); swClear < 22 {
+				t.Fatalf("[%s] 卡片 %s 开关右侧距 apps-list 右边缘不足 22px: swClear=%.2f sw=%+v appsList=%+v", phase, id, swClear, sw.Bounds, appsList)
+			}
+		}
+		if visible == 0 {
+			t.Fatalf("[%s] 未找到任何可见应用卡片", phase)
+		}
+		return visible
+	}
+
+	firstCardBefore, ok := tt.Find("app-card-app-01")
+	if !ok {
+		t.Fatal("初始未找到第一张应用卡片 app-card-app-01")
+	}
+	if topInset := firstCardBefore.Y - appsList.Y; math.Abs(float64(topInset-14)) > 1.5 {
+		t.Fatalf("首张应用卡片顶部内边距应为 14px: got=%.2f (card.Y=%.2f, list.Y=%.2f)", topInset, firstCardBefore.Y, appsList.Y)
+	}
+	initialVisible := assertVisibleCardsGeometry("initial")
+	t.Logf("initial geometry: mainCard=%+v appsList=%+v searchInput=%+v firstCard=%+v visible=%d", mainCard, appsList, searchInput, firstCardBefore, initialVisible)
+
+	// Scroll down sufficiently to verify scrolling works and later cards keep identical padding/clearance.
+	tt.Scroll(ui.Point{X: appsList.X + appsList.W/2, Y: appsList.Y + appsList.H/2}, 0, 800)
+	tt.Frame()
+
+	lastCard, ok := tt.Find("app-card-app-18")
+	if !ok || lastCard.Y+lastCard.H > appsList.Y+appsList.H {
+		// Scroll once more if needed to reach the bottom of the 18-card list.
+		tt.Scroll(ui.Point{X: appsList.X + appsList.W/2, Y: appsList.Y + appsList.H/2}, 0, 800)
+		tt.Frame()
+		lastCard, ok = tt.Find("app-card-app-18")
+	}
+	if !ok {
+		t.Fatal("向下滚动后未渲染末尾应用卡片 app-card-app-18")
+	}
+	if firstAfter, found := tt.Find("app-card-app-01"); found && firstAfter.Y >= firstCardBefore.Y {
+		t.Fatalf("列表滚动未生效: beforeY=%.2f afterY=%.2f", firstCardBefore.Y, firstAfter.Y)
+	}
+	if lastCard.Y+lastCard.H > appsList.Y+appsList.H-14 {
+		t.Fatalf("滚动到底部后末尾卡片未保留底部内边距: lastBottom=%.2f listBottom=%.2f", lastCard.Y+lastCard.H, appsList.Y+appsList.H)
+	}
+	scrolledVisible := assertVisibleCardsGeometry("scrolled")
+	t.Logf("scrolled geometry: lastCard=%+v listBottom=%.2f visible=%d", lastCard, appsList.Y+appsList.H, scrolledVisible)
+
+	assertCleanUI(t, tt)
+}
+
 func TestLogsPageCopyClearAndAutoScroll(t *testing.T) {
 	service, err := app.Open(filepath.Join(t.TempDir(), "config.json"), nil, nil)
 	if err != nil {

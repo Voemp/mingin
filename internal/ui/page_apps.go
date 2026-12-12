@@ -305,14 +305,6 @@ func (w *workspace) renderAppsPage() {
 			style.Width(style.Fill),
 			style.Grow(1),
 			style.MinHeight(0),
-			style.PaddingTop(func() float32 {
-				if len(w.state.Get().Profiles) == 0 {
-					return 18
-				}
-				return 14
-			}),
-			style.PaddingX(24),
-			style.PaddingBottom(16),
 		).Children(func() {
 			ui.DynamicOn(func() string {
 				st := w.state.Get()
@@ -330,65 +322,86 @@ func (w *workspace) renderAppsPage() {
 				return "list:" + p.ID
 			}, func(mode string) {
 				if mode == "no-profiles" {
-					kit.EmptyState(
-						kit.IconApps,
-						"暂无接入点",
-						"请先在首页添加并登录接入点，登录后网关发布的应用将展示在这里。",
-						func() {
-							kit.Button("前往首页",
-								kit.WithVariant(kit.ButtonPrimary),
-								kit.WithOnClick(func() { w.activePage.Set(PageHome) }),
-							)
-						},
-					)
+					ui.Box().Style(
+						style.Width(style.Fill),
+						style.PaddingTop(18),
+						style.PaddingX(24),
+						style.PaddingBottom(16),
+					).Children(func() {
+						kit.EmptyState(
+							kit.IconApps,
+							"暂无接入点",
+							"请先在首页添加并登录接入点，登录后网关发布的应用将展示在这里。",
+							func() {
+								kit.Button("前往首页",
+									kit.WithVariant(kit.ButtonPrimary),
+									kit.WithOnClick(func() { w.activePage.Set(PageHome) }),
+								)
+							},
+						)
+					})
 					return
 				}
 
 				if strings.HasPrefix(mode, "empty:") {
 					tabID := w.appsTabID.Peek()
 					p := lookup(w.state.Peek(), tabID)
-					if p.Status == app.Online {
-						kit.EmptyState(
-							kit.IconApps,
-							"暂无可用应用",
-							"当前网关未向「"+p.Name+"」发布任何内网应用资源。",
-							nil,
-						)
-					} else {
-						kit.EmptyState(
-							kit.IconApps,
-							"接入点未连接",
-							"登录「"+p.Name+"」后即可查看并控制该接入点发布的应用。",
-							func() {
-								kit.Button("立即登录",
-									kit.WithVariant(kit.ButtonPrimary),
-									kit.WithIcon(kit.IconPower),
-									kit.WithDisabled(w.busy),
-									kit.WithOnClick(func() { w.startConnect(p.ID) }),
-								)
-							},
-						)
-					}
+					ui.Box().Style(
+						style.Width(style.Fill),
+						style.PaddingTop(14),
+						style.PaddingX(24),
+						style.PaddingBottom(16),
+					).Children(func() {
+						if p.Status == app.Online {
+							kit.EmptyState(
+								kit.IconApps,
+								"暂无可用应用",
+								"当前网关未向「"+p.Name+"」发布任何内网应用资源。",
+								nil,
+							)
+						} else {
+							kit.EmptyState(
+								kit.IconApps,
+								"接入点未连接",
+								"登录「"+p.Name+"」后即可查看并控制该接入点发布的应用。",
+								func() {
+									kit.Button("立即登录",
+										kit.WithVariant(kit.ButtonPrimary),
+										kit.WithIcon(kit.IconPower),
+										kit.WithDisabled(w.busy),
+										kit.WithOnClick(func() { w.startConnect(p.ID) }),
+									)
+								},
+							)
+						}
+					})
 					return
 				}
 
 				tabID := w.appsTabID.Peek()
 				ui.Show(func() bool { return len(filteredApps.Get()) == 0 }, func() {
-					kit.EmptyState(
-						kit.IconSearch,
-						"未找到匹配的应用",
-						"尝试更换搜索关键字或切换应用状态筛选条件。",
-						func() {
-							kit.Button("清除筛选",
-								kit.WithVariant(kit.ButtonSecondary),
-								kit.WithKey("btn-clear-apps-filter"),
-								kit.WithOnClick(func() {
-									w.appsSearch.Set("")
-									w.appsFilter.Set("all")
-								}),
-							)
-						},
-					)
+					ui.Box().Style(
+						style.Width(style.Fill),
+						style.PaddingTop(14),
+						style.PaddingX(24),
+						style.PaddingBottom(16),
+					).Children(func() {
+						kit.EmptyState(
+							kit.IconSearch,
+							"未找到匹配的应用",
+							"尝试更换搜索关键字或切换应用状态筛选条件。",
+							func() {
+								kit.Button("清除筛选",
+									kit.WithVariant(kit.ButtonSecondary),
+									kit.WithKey("btn-clear-apps-filter"),
+									kit.WithOnClick(func() {
+										w.appsSearch.Set("")
+										w.appsFilter.Set("all")
+									}),
+								)
+							},
+						)
+					})
 				})
 
 				ui.Show(func() bool { return len(filteredApps.Get()) > 0 }, func() {
@@ -483,8 +496,18 @@ func (w *workspace) renderAppsPage() {
 						})
 					}).
 						EstimatedRowHeight(84).
-						Style(style.Width(style.Fill), style.Grow(1), style.MinHeight(0)).
-						RowStyle(style.Radius(0))
+						Style(
+							style.Width(style.Fill),
+							style.Grow(1),
+							style.MinHeight(0),
+							style.PaddingTop(14),
+							style.PaddingBottom(16),
+							style.PaddingLeft(24),
+							style.PaddingRight(24),
+						).
+						RowStyle(style.Radius(0)).
+						Key("apps-list").
+						Label("应用列表")
 				})
 			})
 		})
