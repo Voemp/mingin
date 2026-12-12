@@ -318,30 +318,10 @@ func TestRouteDiagnostics(t *testing.T) {
 		t.Fatalf("TestRoute mutated Service.Conflict: %+v", service.State().Conflict)
 	}
 
-	// 12. Unmatched messages across all RoutingModes
-	modeExpectations := []struct {
-		mode     string
-		contains string
-	}{
-		{store.RoutingModeSplit, "系统代理下将直连"},
-		{store.RoutingModeBypassDirect, "均将直连"},
-		{store.RoutingModeOnlyApps, "仅转发已启用应用模式下将被拒绝"},
-	}
-	for _, tc := range modeExpectations {
-		if err := service.UpdateSettings(store.Settings{
-			ListenAddress:              "127.0.0.1",
-			SOCKSPort:                  1080,
-			SOCKSEnabled:               store.BoolPtr(true),
-			HealthCheckIntervalSeconds: 60,
-			RoutingMode:                tc.mode,
-			AutoReconnect:              store.BoolPtr(true),
-		}); err != nil {
-			t.Fatal(err)
-		}
-		res := service.TestRoute("public.example.net")
-		if res.Verdict != app.RouteUnmatched || !strings.Contains(res.Message, tc.contains) {
-			t.Fatalf("mode %s unmatched result = %+v, want message containing %q", tc.mode, res, tc.contains)
-		}
+	// 12. Unmatched message
+	res := service.TestRoute("public.example.net")
+	if res.Verdict != app.RouteUnmatched || res.Message != "未匹配任何接入点应用，系统代理下将直连，SOCKS5 下将被拒绝" {
+		t.Fatalf("unexpected unmatched result = %+v", res)
 	}
 }
 

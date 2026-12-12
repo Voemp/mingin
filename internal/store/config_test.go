@@ -18,7 +18,7 @@ func TestLoadMissingConfigReturnsDefaults(t *testing.T) {
 	}
 	s := cfg.Settings
 	if s.ListenAddress != "127.0.0.1" || s.SOCKSPort != 1080 || !s.IsSOCKSEnabled() ||
-		s.HealthCheckIntervalSeconds != 60 || s.RoutingMode != store.RoutingModeSplit || !s.IsAutoReconnect() {
+		s.HealthCheckIntervalSeconds != 60 || !s.IsAutoReconnect() {
 		t.Fatalf("unexpected default settings: %+v", s)
 	}
 }
@@ -43,8 +43,36 @@ func TestLoadLegacyV1ConfigPopulatesSettingsDefaults(t *testing.T) {
 	}
 	s := cfg.Settings
 	if s.ListenAddress != "127.0.0.1" || s.SOCKSPort != 1080 || !s.IsSOCKSEnabled() ||
-		s.HealthCheckIntervalSeconds != 60 || s.RoutingMode != store.RoutingModeSplit || !s.IsAutoReconnect() {
+		s.HealthCheckIntervalSeconds != 60 || !s.IsAutoReconnect() {
 		t.Fatalf("legacy config settings not defaulted: %+v", s)
+	}
+}
+
+func TestLoadLegacyConfigIgnoresRoutingMode(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	legacy := `{
+  "version": 1,
+  "profiles": [],
+  "settings": {
+    "listen_address": "::1",
+    "socks_port": 2080,
+    "socks_enabled": false,
+    "health_check_interval_seconds": 90,
+    "routing_mode": "bypass_direct",
+    "auto_reconnect": false
+  }
+}`
+	if err := os.WriteFile(path, []byte(legacy), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := store.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := cfg.Settings
+	if s.ListenAddress != "::1" || s.SOCKSPort != 2080 || s.IsSOCKSEnabled() ||
+		s.HealthCheckIntervalSeconds != 90 || s.IsAutoReconnect() {
+		t.Fatalf("unexpected settings loaded from legacy config with routing_mode: %+v", s)
 	}
 }
 
@@ -65,7 +93,6 @@ func TestSaveAndLoadPreservesSettingsAndAutoLogin(t *testing.T) {
 			SOCKSPort:                  2080,
 			SOCKSEnabled:               store.BoolPtr(false),
 			HealthCheckIntervalSeconds: 120,
-			RoutingMode:                store.RoutingModeBypassDirect,
 			AutoReconnect:              store.BoolPtr(false),
 		},
 	}
@@ -81,7 +108,7 @@ func TestSaveAndLoadPreservesSettingsAndAutoLogin(t *testing.T) {
 	}
 	if got.Settings.ListenAddress != "::1" || got.Settings.SOCKSPort != 2080 ||
 		got.Settings.IsSOCKSEnabled() || got.Settings.HealthCheckIntervalSeconds != 120 ||
-		got.Settings.RoutingMode != store.RoutingModeBypassDirect || got.Settings.IsAutoReconnect() {
+		got.Settings.IsAutoReconnect() {
 		t.Fatalf("settings mismatch: %+v", got.Settings)
 	}
 }
@@ -91,10 +118,9 @@ func TestNormalizeSettingsHandlesInvalidValues(t *testing.T) {
 		ListenAddress:              "   ",
 		SOCKSPort:                  70000,
 		HealthCheckIntervalSeconds: 5,
-		RoutingMode:                "unknown",
 	})
 	if got.ListenAddress != "127.0.0.1" || got.SOCKSPort != 1080 || !got.IsSOCKSEnabled() ||
-		got.HealthCheckIntervalSeconds != 60 || got.RoutingMode != store.RoutingModeSplit || !got.IsAutoReconnect() {
+		got.HealthCheckIntervalSeconds != 60 || !got.IsAutoReconnect() {
 		t.Fatalf("normalized unexpected: %+v", got)
 	}
 }

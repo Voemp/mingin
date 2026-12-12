@@ -201,7 +201,7 @@ func TestStartAutoLoginAndDetectGateway(t *testing.T) {
 	}
 }
 
-func TestSettingsValidationAndRoutingModes(t *testing.T) {
+func TestSettingsValidationAndRoutingBehavior(t *testing.T) {
 	directListener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -234,14 +234,29 @@ func TestSettingsValidationAndRoutingModes(t *testing.T) {
 
 	// Validation checks
 	for _, bad := range []store.Settings{
-		{ListenAddress: "0.0.0.0", SOCKSPort: 1080, HealthCheckIntervalSeconds: 60, RoutingMode: store.RoutingModeSplit},
-		{ListenAddress: "127.0.0.1", SOCKSPort: 0, HealthCheckIntervalSeconds: 60, RoutingMode: store.RoutingModeSplit},
-		{ListenAddress: "127.0.0.1", SOCKSPort: 1080, HealthCheckIntervalSeconds: 5, RoutingMode: store.RoutingModeSplit},
-		{ListenAddress: "127.0.0.1", SOCKSPort: 1080, HealthCheckIntervalSeconds: 60, RoutingMode: "invalid"},
+		{ListenAddress: "0.0.0.0", SOCKSPort: 1080, HealthCheckIntervalSeconds: 60},
+		{ListenAddress: "127.0.0.1", SOCKSPort: 0, HealthCheckIntervalSeconds: 60},
+		{ListenAddress: "127.0.0.1", SOCKSPort: 1080, HealthCheckIntervalSeconds: 5},
 	} {
 		if err := service.UpdateSettings(bad); err == nil {
 			t.Fatalf("expected validation error for %+v", bad)
 		}
+	}
+
+	if err := service.UpdateSettings(store.Settings{
+		ListenAddress:              "localhost",
+		SOCKSPort:                  2080,
+		SOCKSEnabled:               store.BoolPtr(false),
+		HealthCheckIntervalSeconds: 30,
+		AutoReconnect:              store.BoolPtr(false),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	gotSettings := service.Settings()
+	if gotSettings.ListenAddress != "localhost" || gotSettings.SOCKSPort != 2080 ||
+		gotSettings.IsSOCKSEnabled() || gotSettings.HealthCheckIntervalSeconds != 30 ||
+		gotSettings.IsAutoReconnect() {
+		t.Fatalf("unexpected persisted settings: %+v", gotSettings)
 	}
 
 	if err := service.SaveProfile(store.Profile{ID: "A", Name: "A", Gateway: "vpn.example.org"}); err != nil {
@@ -255,62 +270,29 @@ func TestSettingsValidationAndRoutingModes(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	// 1) split mode: HTTP unmatched -> direct; SOCKS unmatched -> ErrUnmatched
+	// Unmatched: HTTP -> direct; SOCKS5 -> ErrUnmatched
 	if _, err := service.DialSOCKSContext(ctx, "tcp", directListener.Addr().String()); !errors.Is(err, routing.ErrUnmatched) {
-		t.Fatalf("split SOCKS unmatched = %v, want ErrUnmatched", err)
+		t.Fatalf("SOCKS unmatched = %v, want ErrUnmatched", err)
 	}
-	c, err := service.DialHTTPContext(ctx, "tcp", directListener.Addr().String())
+	httpConn, err := service.DialHTTPContext(ctx, "tcp", directListener.Addr().String())
 	if err != nil {
-		t.Fatalf("split HTTP unmatched failed: %v", err)
+		t.Fatalf("HTTP unmatched failed: %v", err)
 	}
-	c.Close()
+	var b [1]byte
+	_, _ = io.ReadFull(httpConn, b[:])
+	httpConn.Close()
+	if b[0] != 'D' {
+		t.Fatalf("expected direct reply D, got %q", b[:])
+	}
 
-	// 2) bypass_direct mode: both HTTP and SOCKS unmatched -> direct
-	if err := service.UpdateSettings(store.Settings{
-		ListenAddress:              "localhost",
-		SOCKSPort:                  1080,
-		SOCKSEnabled:               store.BoolPtr(true),
-		HealthCheckIntervalSeconds: 30,
-		RoutingMode:                store.RoutingModeBypassDirect,
-		AutoReconnect:              store.BoolPtr(true),
-	}); err != nil {
-		t.Fatal(err)
-	}
+	// Matched enabled app: both HTTP and SOCKS5 -> tunnel
 	for _, fn := range []func(context.Context, string, string) (net.Conn, error){service.DialHTTPContext, service.DialSOCKSContext} {
-		conn, err := fn(ctx, "tcp", directListener.Addr().String())
+		tunConn, err := fn(ctx, "tcp", "192.0.2.50:443")
 		if err != nil {
-			t.Fatalf("bypass_direct unmatched dial failed: %v", err)
+			t.Fatalf("matched dial failed: %v", err)
 		}
-		var b [1]byte
-		_, _ = io.ReadFull(conn, b[:])
-		conn.Close()
-		if b[0] != 'D' {
-			t.Fatalf("expected direct reply D, got %q", b[:])
-		}
+		tunConn.Close()
 	}
-
-	// 3) only_apps mode: both HTTP and SOCKS unmatched -> ErrUnmatched; matched -> tunnel
-	if err := service.UpdateSettings(store.Settings{
-		ListenAddress:              "127.0.0.1",
-		SOCKSPort:                  1080,
-		SOCKSEnabled:               store.BoolPtr(true),
-		HealthCheckIntervalSeconds: 30,
-		RoutingMode:                store.RoutingModeOnlyApps,
-		AutoReconnect:              store.BoolPtr(true),
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := service.DialHTTPContext(ctx, "tcp", directListener.Addr().String()); !errors.Is(err, routing.ErrUnmatched) {
-		t.Fatalf("only_apps HTTP unmatched = %v, want ErrUnmatched", err)
-	}
-	if _, err := service.DialSOCKSContext(ctx, "tcp", directListener.Addr().String()); !errors.Is(err, routing.ErrUnmatched) {
-		t.Fatalf("only_apps SOCKS unmatched = %v, want ErrUnmatched", err)
-	}
-	tunConn, err := service.DialHTTPContext(ctx, "tcp", "192.0.2.50:443")
-	if err != nil {
-		t.Fatalf("only_apps matched dial failed: %v", err)
-	}
-	tunConn.Close()
 }
 
 func reserveFreePort(t *testing.T) int {
@@ -340,7 +322,6 @@ func TestSOCKSManagerDynamicLifecycle(t *testing.T) {
 		SOCKSPort:                  p1,
 		SOCKSEnabled:               store.BoolPtr(true),
 		HealthCheckIntervalSeconds: 60,
-		RoutingMode:                store.RoutingModeSplit,
 		AutoReconnect:              store.BoolPtr(true),
 	}
 	if err := mgr.Apply(s1); err != nil {

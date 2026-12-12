@@ -7,24 +7,18 @@ import (
 	"net/netip"
 
 	"nelan/internal/routing"
-	"nelan/internal/store"
 )
 
-// DialHTTPContext applies the tunnel policy first and follows the configured
-// routing mode for unmatched traffic.
+// DialHTTPContext forwards matched enabled apps through the tunnel (never
+// silently falling back for disabled/offline apps) and dials unmatched traffic
+// directly.
 func (s *Service) DialHTTPContext(ctx context.Context, network, address string) (net.Conn, error) {
-	if s.Settings().RoutingMode == store.RoutingModeOnlyApps {
-		return s.DialContext(ctx, network, address)
-	}
 	return s.dialTunnelOrDirect(ctx, network, address)
 }
 
-// DialSOCKSContext applies the tunnel policy first and follows the configured
-// routing mode for unmatched traffic.
+// DialSOCKSContext strictly forwards matched enabled apps through the tunnel
+// and rejects unmatched traffic with routing.ErrUnmatched.
 func (s *Service) DialSOCKSContext(ctx context.Context, network, address string) (net.Conn, error) {
-	if s.Settings().RoutingMode == store.RoutingModeBypassDirect {
-		return s.dialTunnelOrDirect(ctx, network, address)
-	}
 	return s.DialContext(ctx, network, address)
 }
 

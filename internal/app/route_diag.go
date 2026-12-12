@@ -11,7 +11,6 @@ import (
 	"strings"
 
 	"nelan/internal/routing"
-	"nelan/internal/store"
 )
 
 type RouteVerdict string
@@ -44,7 +43,7 @@ type RouteTestResult struct {
 	AppID       string
 	AppName     string
 	RuleSummary string
-	Message     string // crisp localized explanation including effective routing mode action!
+	Message     string // crisp localized explanation of the effective routing action!
 	Candidates  []RouteCandidate
 	Target      routing.Target
 }
@@ -70,7 +69,6 @@ func (s *Service) TestRoute(rawInput string) RouteTestResult {
 		return result
 	}
 
-	routingMode := store.NormalizeSettings(s.config.Settings).RoutingMode
 	routes := s.routes
 
 	var selectedID string
@@ -222,7 +220,7 @@ func (s *Service) TestRoute(rawInput string) RouteTestResult {
 	}
 
 	result.Verdict = RouteUnmatched
-	result.Message = unmatchedMessage(routingMode)
+	result.Message = unmatchedMessage()
 	return result
 }
 
@@ -333,13 +331,6 @@ func displayAppName(appName, appID string) string {
 	return appID
 }
 
-func unmatchedMessage(routingMode string) string {
-	switch routingMode {
-	case store.RoutingModeBypassDirect:
-		return "未匹配任何接入点应用，绕过直连模式下系统代理与 SOCKS5 均将直连"
-	case store.RoutingModeOnlyApps:
-		return "未匹配任何接入点应用，仅转发已启用应用模式下将被拒绝"
-	default:
-		return "未匹配任何接入点应用，系统代理下将直连，SOCKS5 下将被拒绝"
-	}
+func unmatchedMessage() string {
+	return "未匹配任何接入点应用，系统代理下将直连，SOCKS5 下将被拒绝"
 }

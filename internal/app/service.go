@@ -217,9 +217,9 @@ func (s *Service) UpdateSettings(next store.Settings) error {
 	}
 	close(s.settingsWake)
 	s.settingsWake = make(chan struct{})
-	s.logs.Addf(LogInfo, "已更新设置：SOCKS5=%t (%s:%d)，分流模式=%s，健康检查=%ds，自动重连=%t",
+	s.logs.Addf(LogInfo, "已更新设置：SOCKS5=%t (%s:%d)，健康检查=%ds，自动重连=%t",
 		validated.IsSOCKSEnabled(), validated.ListenAddress, validated.SOCKSPort,
-		validated.RoutingMode, validated.HealthCheckIntervalSeconds, validated.IsAutoReconnect())
+		validated.HealthCheckIntervalSeconds, validated.IsAutoReconnect())
 	return nil
 }
 
@@ -242,21 +242,11 @@ func validateAndNormalizeSettings(next store.Settings) (store.Settings, error) {
 	if next.HealthCheckIntervalSeconds < store.MinHealthCheckIntervalSeconds || next.HealthCheckIntervalSeconds > store.MaxHealthCheckIntervalSeconds {
 		return store.Settings{}, fmt.Errorf("健康检查间隔必须在 %d 到 %d 秒之间", store.MinHealthCheckIntervalSeconds, store.MaxHealthCheckIntervalSeconds)
 	}
-	routingMode := strings.TrimSpace(next.RoutingMode)
-	if routingMode == "" {
-		routingMode = store.RoutingModeSplit
-	}
-	switch routingMode {
-	case store.RoutingModeSplit, store.RoutingModeBypassDirect, store.RoutingModeOnlyApps:
-	default:
-		return store.Settings{}, errors.New("不支持的分流模式")
-	}
 	return store.Settings{
 		ListenAddress:              listenAddr,
 		SOCKSPort:                  next.SOCKSPort,
 		SOCKSEnabled:               store.BoolPtr(next.IsSOCKSEnabled()),
 		HealthCheckIntervalSeconds: next.HealthCheckIntervalSeconds,
-		RoutingMode:                routingMode,
 		AutoReconnect:              store.BoolPtr(next.IsAutoReconnect()),
 	}, nil
 }

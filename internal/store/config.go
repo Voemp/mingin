@@ -12,10 +12,6 @@ import (
 )
 
 const (
-	RoutingModeSplit        = "split"
-	RoutingModeBypassDirect = "bypass_direct"
-	RoutingModeOnlyApps     = "only_apps"
-
 	DefaultListenAddress              = "127.0.0.1"
 	DefaultSOCKSPort                  = 1080
 	DefaultHealthCheckIntervalSeconds = 60
@@ -28,7 +24,6 @@ type Settings struct {
 	SOCKSPort                  int    `json:"socks_port,omitempty"`
 	SOCKSEnabled               *bool  `json:"socks_enabled,omitempty"`
 	HealthCheckIntervalSeconds int    `json:"health_check_interval_seconds,omitempty"`
-	RoutingMode                string `json:"routing_mode,omitempty"`
 	AutoReconnect              *bool  `json:"auto_reconnect,omitempty"`
 }
 
@@ -40,7 +35,6 @@ func DefaultSettings() Settings {
 		SOCKSPort:                  DefaultSOCKSPort,
 		SOCKSEnabled:               BoolPtr(true),
 		HealthCheckIntervalSeconds: DefaultHealthCheckIntervalSeconds,
-		RoutingMode:                RoutingModeSplit,
 		AutoReconnect:              BoolPtr(true),
 	}
 }
@@ -56,11 +50,6 @@ func NormalizeSettings(s Settings) Settings {
 	s.SOCKSEnabled = BoolPtr(s.IsSOCKSEnabled())
 	if s.HealthCheckIntervalSeconds < MinHealthCheckIntervalSeconds || s.HealthCheckIntervalSeconds > MaxHealthCheckIntervalSeconds {
 		s.HealthCheckIntervalSeconds = DefaultHealthCheckIntervalSeconds
-	}
-	switch s.RoutingMode {
-	case RoutingModeSplit, RoutingModeBypassDirect, RoutingModeOnlyApps:
-	default:
-		s.RoutingMode = RoutingModeSplit
 	}
 	s.AutoReconnect = BoolPtr(s.IsAutoReconnect())
 	return s

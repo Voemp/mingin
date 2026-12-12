@@ -15,65 +15,6 @@ import (
 	"nelan/internal/ui/kit"
 )
 
-type routingOption struct {
-	id          string
-	label       string
-	description string
-}
-
-var routingOptions = []routingOption{
-	{
-		id:          store.RoutingModeSplit,
-		label:       "按应用分流（默认）",
-		description: "系统代理仅将匹配已启用应用的流量走隧道，其余直连；SOCKS5 仅转发匹配已启用应用的流量。",
-	},
-	{
-		id:          store.RoutingModeBypassDirect,
-		label:       "按应用分流（含 SOCKS5 直连）",
-		description: "系统代理与 SOCKS5 对匹配已启用应用的流量走隧道，未匹配目标自动直连放行。",
-	},
-	{
-		id:          store.RoutingModeOnlyApps,
-		label:       "仅转发已启用应用",
-		description: "系统代理与 SOCKS5 均严格只转发已启用应用匹配的流量，未匹配目标将被拒绝。",
-	},
-}
-
-var routingOptionLabels = func() []string {
-	out := make([]string, len(routingOptions))
-	for i, o := range routingOptions {
-		out[i] = o.label
-	}
-	return out
-}()
-
-func routingLabelFor(id string) string {
-	for _, o := range routingOptions {
-		if o.id == id {
-			return o.label
-		}
-	}
-	return routingOptions[0].label
-}
-
-func routingIDFor(label string) string {
-	for _, o := range routingOptions {
-		if o.label == label {
-			return o.id
-		}
-	}
-	return store.RoutingModeSplit
-}
-
-func routingDescFor(label string) string {
-	for _, o := range routingOptions {
-		if o.label == label {
-			return o.description
-		}
-	}
-	return routingOptions[0].description
-}
-
 type thanksProject struct {
 	name string
 	desc string
@@ -124,7 +65,6 @@ func settingsEqual(a, b store.Settings) bool {
 		a.SOCKSPort == b.SOCKSPort &&
 		a.IsSOCKSEnabled() == b.IsSOCKSEnabled() &&
 		a.HealthCheckIntervalSeconds == b.HealthCheckIntervalSeconds &&
-		a.RoutingMode == b.RoutingMode &&
 		a.IsAutoReconnect() == b.IsAutoReconnect()
 }
 
@@ -141,7 +81,6 @@ func (w *workspace) renderSettingsPage() {
 	listenAddr := ui.NewSignal(committed.ListenAddress)
 	socksPort := ui.NewSignal(strconv.Itoa(committed.SOCKSPort))
 	socksEnabled := ui.NewSignal(committed.IsSOCKSEnabled())
-	routingLabel := ui.NewSignal(routingLabelFor(committed.RoutingMode))
 	healthInterval := ui.NewSignal(strconv.Itoa(committed.HealthCheckIntervalSeconds))
 	autoReconnect := ui.NewSignal(committed.IsAutoReconnect())
 
@@ -183,7 +122,6 @@ func (w *workspace) renderSettingsPage() {
 		}
 
 		next.SOCKSEnabled = store.BoolPtr(socksEnabled.Peek())
-		next.RoutingMode = routingIDFor(routingLabel.Peek())
 		next.AutoReconnect = store.BoolPtr(autoReconnect.Peek())
 
 		if settingsEqual(next, committed) {
@@ -252,7 +190,6 @@ func (w *workspace) renderSettingsPage() {
 
 	type discreteSettings struct {
 		socksEnabled  bool
-		routingLabel  string
 		autoReconnect bool
 	}
 
@@ -260,7 +197,6 @@ func (w *workspace) renderSettingsPage() {
 	ui.Watch(func() discreteSettings {
 		return discreteSettings{
 			socksEnabled:  socksEnabled.Get(),
-			routingLabel:  routingLabel.Get(),
 			autoReconnect: autoReconnect.Get(),
 		}
 	}, func(_, _ discreteSettings) {
@@ -347,22 +283,6 @@ func (w *workspace) renderSettingsPage() {
 							}),
 						)
 					})
-				})
-
-				ui.Column().Style(style.Width(style.Fill), style.Gap(5)).Children(func() {
-					ui.Text("分流模式").Style(
-						style.FontSize(12.5),
-						style.FontWeight(style.Medium),
-						style.TextColor(kit.Tokens.TextSecondary),
-					)
-					kit.Select(routingLabel, routingOptionLabels,
-						kit.WithKey("select-routing-mode"),
-						kit.WithAriaLabel("分流模式"),
-						kit.WithSelectWidth(280),
-					)
-					ui.Text(func() string {
-						return routingDescFor(routingLabel.Get())
-					}).Style(kit.TextCaption)
 				})
 			}, style.Padding(14), style.Gap(10))
 

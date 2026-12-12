@@ -552,7 +552,6 @@ func TestSettingsPageSOCKSManagerAndAbout(t *testing.T) {
 		SOCKSPort:                  initialPort,
 		SOCKSEnabled:               store.BoolPtr(true),
 		HealthCheckIntervalSeconds: 60,
-		RoutingMode:                store.RoutingModeSplit,
 		AutoReconnect:              store.BoolPtr(true),
 	})
 
@@ -575,6 +574,9 @@ func TestSettingsPageSOCKSManagerAndAbout(t *testing.T) {
 	if tt.HasText("保存设置") || tt.HasText("重置") {
 		t.Fatalf("设置页面不应再显示「保存设置」或「重置」按钮：%v", tt.Texts())
 	}
+	if tt.HasText("分流模式") {
+		t.Fatalf("设置页面不应再显示「分流模式」：%v", tt.Texts())
+	}
 
 	// Edit SOCKS port -> auto-saves after 350ms debounce without clicking any Save button
 	if err := tt.Click("统一入口端口"); err != nil {
@@ -592,17 +594,40 @@ func TestSettingsPageSOCKSManagerAndAbout(t *testing.T) {
 		t.Fatalf("SOCKSManager 地址 = %q, want %q", socksMgr.Address(), wantAddr)
 	}
 
-	// Select routing mode -> persists immediately
-	if err := tt.Click("分流模式"); err != nil {
+	// Edit listen address -> auto-saves after 350ms debounce, then restore 127.0.0.1
+	if err := tt.Click("监听地址"); err != nil {
 		t.Fatal(err)
 	}
-	tt.Advance(200 * time.Millisecond)
-	if err := tt.Click("按应用分流（含 SOCKS5 直连）"); err != nil {
+	tt.Key(ui.Cmd, ui.KeyA)
+	tt.Type("localhost")
+	tt.Advance(400 * time.Millisecond)
+	if saved := service.Settings(); saved.ListenAddress != "localhost" {
+		t.Fatalf("编辑监听地址后应自动保存：got=%q, want=localhost", saved.ListenAddress)
+	}
+	if err := tt.Click("监听地址"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Key(ui.Cmd, ui.KeyA)
+	tt.Type("127.0.0.1")
+	tt.Advance(400 * time.Millisecond)
+	if saved := service.Settings(); saved.ListenAddress != "127.0.0.1" {
+		t.Fatalf("恢复监听地址后应自动保存：got=%q, want=127.0.0.1", saved.ListenAddress)
+	}
+
+	// Toggle SOCKS5 switch OFF then ON -> persists immediately and updates SOCKSManager
+	if err := tt.Click("开启统一入口 SOCKS5 代理"); err != nil {
 		t.Fatal(err)
 	}
 	tt.Frame()
-	if saved := service.Settings(); saved.RoutingMode != store.RoutingModeBypassDirect {
-		t.Fatalf("切换分流模式后应立即持久化：got=%q, want=%q", saved.RoutingMode, store.RoutingModeBypassDirect)
+	if saved := service.Settings(); saved.IsSOCKSEnabled() || socksMgr.Address() != "" {
+		t.Fatalf("关闭 SOCKS5 开关后应立即持久化并停止监听：settings=%+v, addr=%q", saved, socksMgr.Address())
+	}
+	if err := tt.Click("开启统一入口 SOCKS5 代理"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if saved := service.Settings(); !saved.IsSOCKSEnabled() || socksMgr.Address() != wantAddr {
+		t.Fatalf("重新开启 SOCKS5 开关后应立即持久化并恢复监听：settings=%+v, addr=%q, want=%q", saved, socksMgr.Address(), wantAddr)
 	}
 
 	// Quick-fill health check interval preset -> persists immediately (0ms delay)

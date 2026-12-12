@@ -358,7 +358,6 @@ func TestE2EAutomationLiveWindow(t *testing.T) {
 			SOCKSPort:                  socksPort,
 			SOCKSEnabled:               store.BoolPtr(true),
 			HealthCheckIntervalSeconds: 60,
-			RoutingMode:                store.RoutingModeSplit,
 			AutoReconnect:              store.BoolPtr(true),
 		},
 	}
@@ -644,7 +643,10 @@ func TestE2EAutomationLiveWindow(t *testing.T) {
 	if treeHasKey(settingsTree, "btn-save-settings") || treeHasKey(settingsTree, "btn-reset-settings") || treeHasLabel(settingsTree, "保存设置") {
 		t.Fatalf("设置页面不应再存在手动保存/重置按钮")
 	}
-	assertCommonPageGeometry("Settings", settingsTree, "input-listen-addr", "input-socks-port", "select-routing-mode", "switch-auto-reconnect")
+	if treeHasKey(settingsTree, "select-routing-mode") || treeHasLabel(settingsTree, "分流模式") {
+		t.Fatalf("设置页面不应再存在「分流模式」选择器")
+	}
+	assertCommonPageGeometry("Settings", settingsTree, "input-listen-addr", "input-socks-port", "switch-socks-enabled", "switch-auto-reconnect")
 	savePNGBytesIfConfigured(t, "live_06_settings.png", client.capturePNG(t, winID))
 
 	// Verify discrete controls save immediately.
@@ -654,23 +656,10 @@ func TestE2EAutomationLiveWindow(t *testing.T) {
 		t.Fatalf("点击 switch-auto-reconnect 后应取消选中：states=%v", sw.States)
 	}
 
-	client.pressKey(t, winID, "select-routing-mode")
+	client.pressKey(t, winID, "switch-socks-enabled")
 	client.idle(t, winID)
-	popupTree := client.tree(t, winID)
-	var bypassID string
-	for _, n := range popupTree.Nodes {
-		if n.Label == "按应用分流（含 SOCKS5 直连）" {
-			bypassID = n.ID
-			break
-		}
-	}
-	if bypassID == "" {
-		t.Fatalf("打开 select-routing-mode 后未找到「按应用分流（含 SOCKS5 直连）」选项")
-	}
-	client.pressID(t, winID, bypassID)
-	client.idle(t, winID)
-	if sel := findNodeByKey(t, client.tree(t, winID), "select-routing-mode"); sel.Value != "按应用分流（含 SOCKS5 直连）" {
-		t.Fatalf("选择分流模式后 value = %q, want %q", sel.Value, "按应用分流（含 SOCKS5 直连）")
+	if sw := findNodeByKey(t, client.tree(t, winID), "switch-socks-enabled"); nodeHasState(sw, "checked") {
+		t.Fatalf("点击 switch-socks-enabled 后应取消选中：states=%v", sw.States)
 	}
 
 	// Verify text fields auto-save after 350ms debounce.
@@ -694,7 +683,7 @@ func TestE2EAutomationLiveWindow(t *testing.T) {
 	}
 	if diskCfg.Settings.ListenAddress != "localhost" ||
 		diskCfg.Settings.SOCKSPort != nextPort ||
-		diskCfg.Settings.RoutingMode != store.RoutingModeBypassDirect ||
+		diskCfg.Settings.IsSOCKSEnabled() ||
 		diskCfg.Settings.IsAutoReconnect() {
 		t.Fatalf("自动保存写入磁盘的设置不匹配：%+v", diskCfg.Settings)
 	}
