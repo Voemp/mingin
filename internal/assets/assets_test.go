@@ -66,35 +66,7 @@ func TestAppIconMatchesResourceFile(t *testing.T) {
 }
 
 func TestEmbeddedSVGs(t *testing.T) {
-	logo, err := ui.ParseSVG([]byte(LogoSVG))
-	if err != nil {
-		t.Fatalf("ParseSVG(LogoSVG) failed: %v", err)
-	}
-	if w, h := logo.Size(); w != 128 || h != 128 {
-		t.Fatalf("LogoSVG size = %vx%v, want 128x128", w, h)
-	}
-	if unsupported := logo.Unsupported(); len(unsupported) > 0 {
-		t.Fatalf("LogoSVG has unsupported SVG features: %v", unsupported)
-	}
-	if img := logo.Image(64, 64, nil); img.RGBAAt(32, 32).A == 0 {
-		t.Fatal("LogoSVG rendered transparent center")
-	}
-
-	mark, err := ui.ParseSVG([]byte(LogoMarkSVG))
-	if err != nil {
-		t.Fatalf("ParseSVG(LogoMarkSVG) failed: %v", err)
-	}
-	if w, h := mark.Size(); w != 24 || h != 24 {
-		t.Fatalf("LogoMarkSVG size = %vx%v, want 24x24", w, h)
-	}
-	if unsupported := mark.Unsupported(); len(unsupported) > 0 {
-		t.Fatalf("LogoMarkSVG has unsupported SVG features: %v", unsupported)
-	}
 	ink := color.NRGBA{R: 15, G: 23, B: 42, A: 255}
-	if img := mark.Image(24, 24, ink); !hasOpaqueColor(img, ink) {
-		t.Fatal("LogoMarkSVG rendered no opaque pixels in currentColor")
-	}
-
 	wordmark, err := ui.ParseSVG([]byte(WordmarkSVG))
 	if err != nil {
 		t.Fatalf("ParseSVG(WordmarkSVG) failed: %v", err)

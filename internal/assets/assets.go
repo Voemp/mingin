@@ -6,20 +6,10 @@ import (
 	"encoding/base64"
 )
 
-// LogoSVG is the full-color nelan brand emblem in SVG format.
-//
-//go:embed logo.svg
-var LogoSVG string
-
 // LogoPNG is the 128x128 RGBA PNG icon for crisp HiDPI UI surfaces.
 //
 //go:embed logo_128.png
 var LogoPNG []byte
-
-// LogoMarkSVG is the monochrome currentColor nelan monogram mark in SVG format.
-//
-//go:embed logo_mark.svg
-var LogoMarkSVG string
 
 // WordmarkSVG is the monochrome currentColor nelan wordmark in SVG format.
 //
