@@ -200,9 +200,14 @@ func TestHomeControlCardsModesAndProfileAddDetect(t *testing.T) {
 	if tt.HasText("全部连接") {
 		t.Fatalf("首页不应再展示「全部连接」按钮：%v", tt.Texts())
 	}
-	for _, want := range []string{"首页", "运行状态", "待机", "0 / 0 在线", "暂无接入点", "系统代理", "TUN 模式", "统一入口 (SOCKS5)", "socks5://127.0.0.1:1080"} {
+	for _, want := range []string{"首页", "0 活跃连接", "0 / 0 在线", "↑ 0 B", "↓ 0 B", "系统代理", "TUN 模式", "统一入口 (SOCKS5)", "socks5://127.0.0.1:1080"} {
 		if !tt.HasText(want) {
 			t.Fatalf("首页缺少文本 %q，当前文本：%v", want, tt.Texts())
+		}
+	}
+	for _, forbidden := range []string{"运行状态", "待机", "在线运行", "正在连接"} {
+		if tt.HasText(forbidden) {
+			t.Fatalf("Hero 卡片不应再渲染 %q，当前文本：%v", forbidden, tt.Texts())
 		}
 	}
 
@@ -406,7 +411,7 @@ func TestSidebarCollapseAndNavigation(t *testing.T) {
 		t.Fatal(err)
 	}
 	tt.Frame()
-	if !tt.HasText("运行状态") {
+	if !tt.HasText("0 活跃连接") || !tt.HasText("0 / 0 在线") {
 		t.Fatalf("未能切换回首页：%v", tt.Texts())
 	}
 
@@ -1402,7 +1407,7 @@ func TestShortcutsAppsFilterLogsFilterAndWorstCase(t *testing.T) {
 		t.Fatalf("点击登录备援节点失败：%v", err)
 	}
 	waitUntil(t, tt, "all profiles connected", func() bool {
-		return tt.HasText("2 / 2 在线") && tt.HasText("在线运行")
+		return tt.HasText("2 / 2 在线") && !tt.HasText("在线运行")
 	})
 
 	// Ctrl+B toggles sidebar collapse & expand.
@@ -1531,7 +1536,7 @@ func TestShortcutsAppsFilterLogsFilterAndWorstCase(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitUntil(t, tt, "all profiles disconnected", func() bool {
-		return tt.HasText("0 / 2 在线") && tt.HasText("待机")
+		return tt.HasText("0 / 2 在线") && tt.HasText("0 活跃连接") && !tt.HasText("待机")
 	})
 
 	assertCleanUI(t, tt)
@@ -2286,6 +2291,12 @@ func TestHomeHeroCardOnlinePortalGlow(t *testing.T) {
 		}
 	}
 
+	for _, forbidden := range []string{"在线运行", "待机", "运行状态", "正在连接"} {
+		if tt.HasText(forbidden) {
+			t.Fatalf("Hero 卡片不应渲染 %q：%v", forbidden, tt.Texts())
+		}
+	}
+
 	restImg := tt.Image()
 	restRGBA := restImg.RGBAAt(portalPt.X, portalPt.Y)
 	restLuma := lumaAt(restImg, portalPt)
@@ -2317,7 +2328,7 @@ func TestHomeHeroCardOnlinePortalGlow(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFrameUntil("p-office online", func() bool {
-		return tt.HasText("在线运行")
+		return tt.HasText("1 / 1 在线")
 	})
 	tt.Advance(48 * time.Millisecond)
 	midOnlineLuma := lumaAt(tt.Image(), portalPt)
@@ -2343,7 +2354,7 @@ func TestHomeHeroCardOnlinePortalGlow(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFrameUntil("p-office offline", func() bool {
-		return tt.HasText("待机")
+		return tt.HasText("0 / 1 在线")
 	})
 	tt.Advance(48 * time.Millisecond)
 	midOfflineLuma := lumaAt(tt.Image(), portalPt)
@@ -2366,7 +2377,7 @@ func TestHomeHeroCardOnlinePortalGlow(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFrameUntil("p-office online (reduce motion)", func() bool {
-		return tt.HasText("在线运行")
+		return tt.HasText("1 / 1 在线")
 	})
 	reducedOnlineLuma := lumaAt(tt.Image(), portalPt)
 	if math.Abs(reducedOnlineLuma-fullLuma) > 2.0 {
@@ -2377,7 +2388,7 @@ func TestHomeHeroCardOnlinePortalGlow(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFrameUntil("p-office offline (reduce motion)", func() bool {
-		return tt.HasText("待机")
+		return tt.HasText("0 / 1 在线")
 	})
 	reducedRestLuma := lumaAt(tt.Image(), portalPt)
 	if math.Abs(reducedRestLuma-restLuma) > 2.0 {
@@ -2385,6 +2396,104 @@ func TestHomeHeroCardOnlinePortalGlow(t *testing.T) {
 	}
 
 	assertCleanUI(t, tt)
+}
+
+func TestHomeHeroCardLayoutAvoidsPortalGlow(t *testing.T) {
+	for _, size := range []struct {
+		name string
+		w, h float32
+	}{
+		{name: "1080x700", w: 1080, h: 700},
+		{name: "840x560", w: 840, h: 560},
+	} {
+		t.Run(size.name, func(t *testing.T) {
+			service, err := app.Open(filepath.Join(t.TempDir(), "config.json"), nil, func(_ context.Context, _ atrust.Settings, _ func(context.Context, atrust.Challenge) (atrust.Answer, error)) (app.Session, error) {
+				return &fakeSession{}, nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer service.Close()
+
+			if err := service.SaveProfile(store.Profile{
+				ID:       "p-office",
+				Name:     "办公网",
+				Gateway:  "office.example.com",
+				Method:   "auth/psw",
+				Username: "alice",
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := service.Connect("p-office", "pw"); err != nil {
+				t.Fatal(err)
+			}
+
+			tt := ui.NewTester(workspace.View(service, network.DefaultSOCKSAddress, workspace.NetworkOptions{}), size.w, size.h)
+			defer tt.Close()
+
+			waitUntil(t, tt, "hero online", func() bool {
+				return tt.HasText("1 / 1 在线")
+			})
+			tt.Advance(300 * time.Millisecond)
+
+			for _, forbidden := range []string{"在线运行", "待机", "运行状态", "正在连接"} {
+				if tt.HasText(forbidden) {
+					t.Fatalf("[%s] Hero 卡片不应渲染 %q：%v", size.name, forbidden, tt.Texts())
+				}
+			}
+
+			heroRect, ok := tt.Find("home-hero-card")
+			if !ok {
+				t.Fatalf("[%s] 未找到 home-hero-card", size.name)
+			}
+			flowsRect, ok := tt.Find("0 活跃连接")
+			if !ok {
+				t.Fatalf("[%s] 未找到顶部活跃连接文本：%v", size.name, tt.Texts())
+			}
+			onlineRect, ok := tt.Find("1 / 1 在线")
+			if !ok {
+				t.Fatalf("[%s] 未找到主在线计数文本：%v", size.name, tt.Texts())
+			}
+			upRect, ok := tt.Find("↑ 0 B")
+			if !ok {
+				t.Fatalf("[%s] 未找到上传流量文本：%v", size.name, tt.Texts())
+			}
+			downRect, ok := tt.Find("↓ 0 B")
+			if !ok {
+				t.Fatalf("[%s] 未找到下载流量文本：%v", size.name, tt.Texts())
+			}
+
+			const markScale = 1.24
+			portalLeftX := heroRect.X + heroRect.W - 100*markScale + 14 + 32*markScale
+
+			if flowsRect.Y+flowsRect.H > onlineRect.Y {
+				t.Fatalf("[%s] 活跃连接(%+v)应位于在线计数(%+v)上方", size.name, flowsRect, onlineRect)
+			}
+			if onlineRect.Y+onlineRect.H > upRect.Y {
+				t.Fatalf("[%s] 在线计数(%+v)应位于上传流量(%+v)上方", size.name, onlineRect, upRect)
+			}
+			if downRect.Y <= upRect.Y {
+				t.Fatalf("[%s] 下载流量(%+v)应垂直堆叠在上传流量(%+v)下方", size.name, downRect, upRect)
+			}
+			if math.Abs(float64(downRect.X-upRect.X)) > 1.0 {
+				t.Fatalf("[%s] 上传与下载流量应左对齐：up=%+v down=%+v", size.name, upRect, downRect)
+			}
+			if flowsRect.X+flowsRect.W >= portalLeftX {
+				t.Fatalf("[%s] 活跃连接右边界 %.2f 侵入右侧门洞辉光区 %.2f (hero=%+v)", size.name, flowsRect.X+flowsRect.W, portalLeftX, heroRect)
+			}
+			if upRect.X+upRect.W >= portalLeftX {
+				t.Fatalf("[%s] 上传流量右边界 %.2f 侵入右侧门洞辉光区 %.2f (hero=%+v)", size.name, upRect.X+upRect.W, portalLeftX, heroRect)
+			}
+			if downRect.X+downRect.W >= portalLeftX {
+				t.Fatalf("[%s] 下载流量右边界 %.2f 侵入右侧门洞辉光区 %.2f (hero=%+v)", size.name, downRect.X+downRect.W, portalLeftX, heroRect)
+			}
+
+			t.Logf("[%s] hero=%+v portalLeftX=%.2f flows=%+v online=%+v up=%+v down=%+v",
+				size.name, heroRect, portalLeftX, flowsRect, onlineRect, upRect, downRect)
+
+			assertCleanUI(t, tt)
+		})
+	}
 }
 
 func TestNonClickableCardsHaveNoHover(t *testing.T) {
@@ -2438,7 +2547,13 @@ func TestNonClickableCardsHaveNoHover(t *testing.T) {
 		if !ok {
 			t.Fatalf("未找到卡片 %q", label)
 		}
-		restImg := tt.Image()
+		for _, forbidden := range []string{"在线运行", "待机", "运行状态", "正在连接"} {
+		if tt.HasText(forbidden) {
+			t.Fatalf("Hero 卡片不应渲染 %q：%v", forbidden, tt.Texts())
+		}
+	}
+
+	restImg := tt.Image()
 
 		// Hover on the card's top-padding area away from any child buttons or switches.
 		hoverPt := ui.Point{X: rect.X + rect.W/2, Y: rect.Y + 4}

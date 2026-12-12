@@ -177,24 +177,6 @@ func paintHeroPortalMark(p *ui.Painter, r ui.Rect, glow float32) {
 }
 
 func (w *workspace) renderHomePage() {
-	heroTone := func() kit.StatusTone {
-		st := w.state.Get()
-		if countOnline(st) > 0 {
-			return kit.ToneSuccess
-		}
-		for _, p := range st.Profiles {
-			if p.Status == app.Connecting {
-				return kit.ToneWarning
-			}
-		}
-		return kit.ToneNeutral
-	}
-
-	heroPulse := func() bool {
-		t := heroTone()
-		return t == kit.ToneSuccess || t == kit.ToneWarning
-	}
-
 	ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.Gap(0)).Children(func() {
 		// Pinned 3-zone Asymmetric Bento Control Deck (never scrolls).
 		ui.Column().Style(
@@ -237,48 +219,27 @@ func (w *workspace) renderHomePage() {
 					paintHeroPortalMark(p, r, glowTween.Step(p, target))
 				})
 				heroCard.Children(func() {
-					// Top row: frosted live status pill + subtle caption
-					ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Justify(style.SpaceBetween), style.Gap(8)).Children(func() {
-						ui.Row().Style(
-							style.Align(style.Center),
-							style.Justify(style.Center),
-							style.Gap(6),
-							style.Height(22),
-							style.Padding(0, 9),
-							style.Radius(999),
-							style.Background(style.RGBA(255, 255, 255, 0.16)),
-							style.BorderWidth(1),
-							style.BorderColor(style.RGBA(255, 255, 255, 0.20)),
-							style.NoShrink(true),
-						).Children(func() {
-							kit.LiveDot(heroTone, heroPulse)
-							ui.Text(func() string {
-								switch heroTone() {
-								case kit.ToneSuccess:
-									return "在线运行"
-								case kit.ToneWarning:
-									return "正在连接"
-								default:
-									return "待机"
-								}
-							}).Style(
-								style.FontSize(11),
-								style.FontWeight(style.Medium),
-								style.TextColor(style.Hex("#FFFFFF")),
-								style.SingleLine(true),
-								style.NoWrap(true),
-							)
-						})
-
-						ui.Text("运行状态").Style(
-							style.FontSize(11.5),
+					// Top-left: active connections count (clear of the right-side portal mark).
+					ui.Column().Style(
+						style.Width(style.Fill),
+						style.MinWidth(0),
+						style.Align(style.Start),
+						style.PaddingRight(60),
+					).Children(func() {
+						ui.Text(func() string {
+							return fmt.Sprintf("%d 活跃连接", w.stats.Get().ActiveFlows)
+						}).Style(
+							style.FontSize(12),
 							style.FontWeight(style.Medium),
-							style.TextColor(style.RGBA(255, 255, 255, 0.78)),
+							style.TextColor(style.RGBA(255, 255, 255, 0.86)),
+							style.FontFeatures("tnum"),
 							style.SingleLine(true),
+							style.NoWrap(true),
+							style.MaxWidth(style.Fill),
 						)
 					})
 
-					// Middle hero metric
+					// Middle-left: hero primary metric.
 					ui.Text(func() string {
 						st := w.state.Get()
 						return fmt.Sprintf("%d / %d 在线", countOnline(st), len(st.Profiles))
@@ -291,19 +252,35 @@ func (w *workspace) renderHomePage() {
 						style.SingleLine(true),
 					)
 
-					// Bottom summary line
-					ui.Text(func() string {
-						st := w.stats.Get()
-						if st.ActiveFlows > 0 || st.RxBytes+st.TxBytes > 0 {
-							return fmt.Sprintf("%d 活跃连接 · ↑ %s  ↓ %s", st.ActiveFlows, app.FormatBytes(st.TxBytes), app.FormatBytes(st.RxBytes))
-						}
-						return homeSummaryLine(w.state.Get())
-					}).Style(
-						style.FontSize(12),
-						style.FontFeatures("tnum"),
-						style.TextColor(style.RGBA(255, 255, 255, 0.86)),
-						style.MaxLines(2),
-					)
+					// Bottom-left: upload & download totals stacked vertically, bounded strictly left of the portal glow.
+					ui.Column().Style(
+						style.Width(style.Fill),
+						style.MinWidth(0),
+						style.Gap(2),
+						style.Align(style.Start),
+						style.PaddingRight(60),
+					).Children(func() {
+						ui.Text(func() string {
+							return fmt.Sprintf("↑ %s", app.FormatBytes(w.stats.Get().TxBytes))
+						}).Style(
+							style.FontSize(12),
+							style.FontFeatures("tnum"),
+							style.TextColor(style.RGBA(255, 255, 255, 0.88)),
+							style.SingleLine(true),
+							style.NoWrap(true),
+							style.MaxWidth(style.Fill),
+						)
+						ui.Text(func() string {
+							return fmt.Sprintf("↓ %s", app.FormatBytes(w.stats.Get().RxBytes))
+						}).Style(
+							style.FontSize(12),
+							style.FontFeatures("tnum"),
+							style.TextColor(style.RGBA(255, 255, 255, 0.88)),
+							style.SingleLine(true),
+							style.NoWrap(true),
+							style.MaxWidth(style.Fill),
+						)
+					})
 				})
 
 				// Right Column: SOCKS5 Entry card + 2 equal tactile Switch cards.
@@ -540,42 +517,6 @@ func (w *workspace) renderHomePage() {
 			})
 		})
 	})
-}
-
-func homeSummaryLine(st app.State) string {
-	if len(st.Profiles) == 0 {
-		return "暂无接入点"
-	}
-	enabledApps := 0
-	auto := 0
-	seenApps := make(map[string]struct{})
-	for _, p := range st.Profiles {
-		if p.AutoLogin {
-			auto++
-		}
-		if p.Status == app.Online {
-			for _, r := range p.Resources {
-				if p.Disabled[r.AppID] {
-					continue
-				}
-				key := p.ID + ":" + r.AppID
-				if _, ok := seenApps[key]; !ok {
-					seenApps[key] = struct{}{}
-					enabledApps++
-				}
-			}
-		}
-	}
-	switch {
-	case enabledApps > 0 && auto > 0:
-		return fmt.Sprintf("%d 个已启用应用 · %d 个自动登录", enabledApps, auto)
-	case enabledApps > 0:
-		return fmt.Sprintf("%d 个已启用应用", enabledApps)
-	case auto > 0:
-		return fmt.Sprintf("%d 个启动自动登录", auto)
-	default:
-		return "添加并登录接入点以启用分流"
-	}
 }
 
 func (w *workspace) renderConflictBanner() {
