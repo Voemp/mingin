@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -457,7 +458,14 @@ func TestListenRejectsNonLoopback(t *testing.T) {
 			t.Errorf("ListenSOCKS(%q) succeeded, want rejection", address)
 		}
 	}
-	for _, address := range []string{"localhost:0", "[::1]:0", "127.0.0.2:0"} {
+	if err := checkLoopback("127.0.0.2:0"); err != nil {
+		t.Errorf("checkLoopback(127.0.0.2:0): %v", err)
+	}
+	addrs := []string{"localhost:0", "[::1]:0"}
+	if runtime.GOOS != "darwin" {
+		addrs = append(addrs, "127.0.0.2:0")
+	}
+	for _, address := range addrs {
 		s, err := ListenSOCKS(address, noopDial)
 		if err != nil {
 			t.Errorf("ListenSOCKS(%q): %v", address, err)

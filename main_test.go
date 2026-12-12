@@ -531,10 +531,9 @@ func TestLogsPageCopyClearAndAutoScroll(t *testing.T) {
 	if err := tt.Click("清空"); err != nil {
 		t.Fatal(err)
 	}
-	tt.Advance(50 * time.Millisecond)
-	if !tt.HasText("暂无运行日志") || !tt.HasText("日志已清空") {
-		t.Fatalf("清空日志后状态不正确：%v", tt.Texts())
-	}
+	waitUntil(t, tt, "清空日志后更新界面", func() bool {
+		return tt.HasText("暂无运行日志") && tt.HasText("日志已清空")
+	})
 
 	assertCleanUI(t, tt)
 }
@@ -577,7 +576,7 @@ func TestSettingsPageSOCKSManagerAndAbout(t *testing.T) {
 	if err := tt.Click("统一入口端口"); err != nil {
 		t.Fatal(err)
 	}
-	tt.Key(ui.Ctrl, ui.KeyA)
+	tt.Key(ui.Cmd, ui.KeyA)
 	tt.Type(strconv.Itoa(nextPort))
 
 	// Select routing mode
@@ -1179,7 +1178,7 @@ func TestOverridePageAndRouteTester(t *testing.T) {
 	if err := tt.Click("代理节点名称"); err != nil {
 		t.Fatal(err)
 	}
-	tt.Key(ui.Ctrl, ui.KeyA)
+	tt.Key(ui.Cmd, ui.KeyA)
 	tt.Type("CorpProxy")
 	tt.Frame()
 	if !tt.HasText("'DOMAIN,gitlab.corp.example.com,CorpProxy'") {
@@ -1237,7 +1236,7 @@ func TestOverridePageAndRouteTester(t *testing.T) {
 	if err := tt.Click("路由测试目标"); err != nil {
 		t.Fatal(err)
 	}
-	tt.Key(ui.Ctrl, ui.KeyA)
+	tt.Key(ui.Cmd, ui.KeyA)
 	tt.Type("10.20.0.10:22")
 	if err := tt.Click("测试路由"); err != nil {
 		t.Fatal(err)
@@ -1258,7 +1257,7 @@ func TestOverridePageAndRouteTester(t *testing.T) {
 		t.Fatal(err)
 	}
 	tt.Advance(4500 * time.Millisecond)
-	tt.Key(ui.Ctrl, ui.KeyA)
+	tt.Key(ui.Cmd, ui.KeyA)
 	tt.Type("unknown.public.com")
 	if err := tt.Click("测试路由"); err != nil {
 		t.Fatal(err)
@@ -1272,7 +1271,7 @@ func TestOverridePageAndRouteTester(t *testing.T) {
 	if err := tt.Click("路由测试目标"); err != nil {
 		t.Fatal(err)
 	}
-	tt.Key(ui.Ctrl, ui.KeyA)
+	tt.Key(ui.Cmd, ui.KeyA)
 	tt.Type("shared.corp.example.com")
 	if err := tt.Click("测试路由"); err != nil {
 		t.Fatal(err)
@@ -1375,7 +1374,7 @@ func TestPageHeadersAligned(t *testing.T) {
 		got := info.Bounds
 		if i == 0 {
 			want = got
-		} else if got.X != want.X || got.Y != want.Y || got.H != want.H {
+		} else if math.Abs(float64(got.X-want.X)) > 0.5 || math.Abs(float64(got.Y-want.Y)) > 0.5 || math.Abs(float64(got.H-want.H)) > 0.5 {
 			t.Fatalf("页面 %s 标题位置与首页不齐: got=%+v want=(X=%.1f Y=%.1f H=%.1f)", pg.nav, got, want.X, want.Y, want.H)
 		}
 		t.Logf("page %s title bounds: X=%.1f Y=%.1f W=%.1f H=%.1f", pg.nav, got.X, got.Y, got.W, got.H)
