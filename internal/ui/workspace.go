@@ -5,98 +5,670 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
-	"slices"
+	"net"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
-	"mingin/internal/app"
-	"mingin/internal/atrust"
-	"mingin/internal/network"
-	"mingin/internal/routing"
-	"mingin/internal/store"
+	"nelan/internal/app"
+	"nelan/internal/assets"
+	"nelan/internal/routing"
+	"nelan/internal/store"
+	"nelan/internal/ui/kit"
 )
+
+// PageID identifies a top-level page inside the main floating card.
+type PageID string
+
+const (
+	PageHome     PageID = "home"
+	PageApps     PageID = "apps"
+	PageOverride PageID = "override"
+	PageLogs     PageID = "logs"
+	PageSettings PageID = "settings"
+
+	overrideScopeAllLabel = "全部接入点"
+)
+
+type profileModalState struct {
+	Profile store.Profile
+	IsNew   bool
+}
+
+func mustDecodeBitmap(data []byte) *ui.Bitmap {
+	b, err := ui.DecodeBitmap(data)
+	if err != nil {
+		panic("workspace: invalid embedded bitmap: " + err.Error())
+	}
+	return b
+}
 
 var (
-	muted   = style.TextColor(style.Palette.TextMuted)
-	heading = style.Of(style.FontWeight(style.Bold), style.FontSize(23))
-	section = style.Of(style.FontWeight(style.Bold), style.FontSize(15))
-	fillRow = style.Of(style.Width(style.Fill), style.Gap(10), style.Align(style.Center))
+	logoBitmap  = mustDecodeBitmap(assets.LogoPNG)
+	wordmarkSVG = ui.MustParseSVG([]byte(assets.WordmarkSVG))
+
+	filterPillBaseStyle = style.Of(
+		style.Direction(style.Horizontal),
+		style.Align(style.Center),
+		style.Justify(style.Center),
+		style.Height(28),
+		style.Padding(0, 12),
+		style.Radius(999),
+		style.BorderWidth(1),
+		style.BorderColor(kit.Tokens.Border),
+		style.Background(kit.Tokens.ControlBg),
+		style.TextColor(kit.Tokens.TextSecondary),
+		style.FontSize(12),
+		style.FontWeight(style.Medium),
+		style.Cursor(style.CursorPointer),
+		style.NoShrink(true),
+		style.Hover(
+			style.Background(kit.Tokens.ControlHover),
+			style.BorderColor(kit.Tokens.BorderStrong),
+			style.TextColor(kit.Tokens.TextPrimary),
+		),
+		style.Checked(
+			style.Background(kit.Tokens.AccentSoft),
+			style.BorderColor(kit.Tokens.AccentBorder),
+			style.TextColor(kit.Tokens.AccentFg),
+			style.FontWeight(style.Semibold),
+		),
+		kit.HoverTransition,
+	)
+
+	loginMethods = []struct{ label, id string }{
+		{"账号密码", "auth/psw"},
+		{"短信验证码", "auth/smsCheckCode"},
+		{"浏览器登录（CAS）", "auth/cas"},
+		{"浏览器登录（OAuth2）", "auth/httpsOauth2"},
+	}
+
+	loginMethodLabels = func() []string {
+		out := make([]string, len(loginMethods))
+		for i, m := range loginMethods {
+			out[i] = m.label
+		}
+		return out
+	}()
 )
 
-var loginMethods = []struct{ label, id string }{
-	{"账号密码", "auth/psw"},
-	{"短信验证码", "auth/smsCheckCode"},
-	{"浏览器登录（CAS）", "auth/cas"},
-	{"浏览器登录（OAuth2）", "auth/httpsOauth2"},
+// Controller exposes thread-safe UI actions so main.go (tray, window close,
+// OS notifications) can trigger workspace modals cleanly.
+type Controller struct {
+	mu                  sync.Mutex
+	onQuit              func()
+	onFocusChallenge    func(string)
+	onSyncNetwork       func()
+	pendingQuit         bool
+	pendingFocusProfile string
+}
+
+// RequestQuit opens the quit confirmation modal. Safe from any goroutine.
+func (ctrl *Controller) RequestQuit() {
+	if ctrl == nil {
+		return
+	}
+	ctrl.mu.Lock()
+	fn := ctrl.onQuit
+	if fn == nil {
+		ctrl.pendingQuit = true
+	}
+	ctrl.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
+}
+
+// FocusProfileChallenge brings the user to the active challenge modal for profileID
+// (or Home if no challenge is currently pending). Safe from any goroutine.
+func (ctrl *Controller) FocusProfileChallenge(profileID string) {
+	if ctrl == nil {
+		return
+	}
+	ctrl.mu.Lock()
+	fn := ctrl.onFocusChallenge
+	if fn == nil {
+		ctrl.pendingFocusProfile = profileID
+	}
+	ctrl.mu.Unlock()
+	if fn != nil {
+		fn(profileID)
+	}
+}
+
+// SyncNetworkState refreshes UI switches (System Proxy / TUN) from live state.
+// Safe from any goroutine.
+func (ctrl *Controller) SyncNetworkState() {
+	if ctrl == nil {
+		return
+	}
+	ctrl.mu.Lock()
+	fn := ctrl.onSyncNetwork
+	ctrl.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
+}
+
+func (ctrl *Controller) bind(onQuit func(), onFocusChallenge func(string), onSyncNetwork func()) {
+	ctrl.mu.Lock()
+	ctrl.onQuit = onQuit
+	ctrl.onFocusChallenge = onFocusChallenge
+	ctrl.onSyncNetwork = onSyncNetwork
+	quit := ctrl.pendingQuit
+	focus := ctrl.pendingFocusProfile
+	ctrl.pendingQuit = false
+	ctrl.pendingFocusProfile = ""
+	ctrl.mu.Unlock()
+	if focus != "" && onFocusChallenge != nil {
+		onFocusChallenge(focus)
+	}
+	if quit && onQuit != nil {
+		onQuit()
+	}
+}
+
+func (ctrl *Controller) unbind() {
+	ctrl.mu.Lock()
+	ctrl.onQuit = nil
+	ctrl.onFocusChallenge = nil
+	ctrl.onSyncNetwork = nil
+	ctrl.mu.Unlock()
+}
+
+// NetworkOptions configures platform/network dependencies and lifecycle callbacks.
+type NetworkOptions struct {
+	Proxy         *app.ProxyMode
+	TUN           *app.TunMode
+	SOCKS         *app.SOCKSManager
+	StartupError  string
+	Controller    *Controller
+	OnConfirmQuit func()
 }
 
 type workspace struct {
-	service  *app.Service
-	state    *ui.Signal[app.State]
-	selected *ui.Signal[string]
-	busy     *ui.Signal[bool]
-	failure  *ui.Signal[string]
-	form     *ui.Signal[*store.Profile]
-	remove   *ui.Signal[bool]
-	socks    string
-	ctx      context.Context
-	options  NetworkOptions
-	proxyOn  *ui.Signal[bool]
-	tunOn    *ui.Signal[bool]
+	service *app.Service
+	options NetworkOptions
+	ctx     context.Context
+
+	activePage       *ui.Signal[PageID]
+	sidebarCollapsed *ui.Signal[bool]
+
+	state *ui.Signal[app.State]
+	stats *ui.Signal[app.TrafficStats]
+	logs  *ui.Signal[[]app.LogEntry]
+
+	busy    *ui.Signal[bool]
+	proxyOn *ui.Signal[bool]
+	tunOn   *ui.Signal[bool]
+
+	socksAddr    *ui.Signal[string]
+	socksEnabled *ui.Signal[bool]
+	socksErr     *ui.Signal[string]
+
+	appsTabID           *ui.Signal[string]
+	appsSearch          *ui.Signal[string]
+	appsFilter          *ui.Signal[string]
+	appsSearchEl        ui.Element
+	form                *ui.Signal[*profileModalState]
+	deleteTarget        *ui.Signal[*store.Profile]
+	loginPasswordTarget *ui.Signal[string]
+
+	challengeOpen      *ui.Signal[bool]
+	challengeProfileID *ui.Signal[string]
+	quitOpen           *ui.Signal[bool]
+
+	autoScrollLogs *ui.Signal[bool]
+	logsLevel      *ui.Signal[string]
+	logsSearch     *ui.Signal[string]
+	logsSearchEl   ui.Element
+
+	overrideFormat      *ui.Signal[string]
+	overrideScopeLabel  *ui.Signal[string]
+	overrideProxyName   *ui.Signal[string]
+	overrideNoResolve   *ui.Signal[bool]
+	overrideComments    *ui.Signal[bool]
+	overrideOnlyEnabled *ui.Signal[bool]
+	overrideOnlyOnline  *ui.Signal[bool]
+	overrideTestInput   *ui.Signal[string]
+	overrideTestResult  *ui.Signal[*app.RouteTestResult]
+	overrideSearchEl    ui.Element
 }
 
-type NetworkOptions struct {
-	Proxy        *app.ProxyMode
-	TUN          *app.TunMode
-	StartupError string
-}
-
+// View returns the root MyGo UI view function for nelan.
 func View(service *app.Service, socks string, options NetworkOptions) func() {
 	return func() {
-		state := service.State()
-		selected := ""
-		if len(state.Profiles) > 0 {
-			selected = state.Profiles[0].ID
-		}
-		w := &workspace{
-			service: service, socks: socks,
-			state: ui.NewSignalFunc(state, nil), selected: ui.NewSignal(selected),
-			busy: ui.NewSignal(false), failure: ui.NewSignal(""), form: ui.NewSignal[*store.Profile](nil),
-			remove:  ui.NewSignal(false),
-			options: options, proxyOn: ui.NewSignal(false), tunOn: ui.NewSignal(false),
-		}
 		c := ui.Current()
+		c.SetThemes(kit.LightTheme(), kit.DarkTheme())
+
+		state := service.State()
+		initialTab := pickDefaultAppsTab(state, "")
+		initialChallengeID := ""
+		for _, p := range state.Profiles {
+			if p.Pending != nil {
+				initialChallengeID = p.ID
+				break
+			}
+		}
+
+		socksAddr := socks
+		socksEnabled := socks != ""
+		socksErr := ""
+		if options.SOCKS != nil {
+			if addr := options.SOCKS.Address(); addr != "" {
+				socksAddr = addr
+			}
+			socksEnabled = options.SOCKS.Enabled()
+			socksErr = options.SOCKS.Error()
+		}
+
+		w := &workspace{
+			service: service,
+			options: options,
+
+			activePage:       ui.NewSignal(PageHome),
+			sidebarCollapsed: ui.NewSignal(false),
+
+			state: ui.NewSignalFunc(state, nil),
+			stats: ui.NewSignal(state.Stats),
+			logs:  ui.NewSignalFunc(service.Logs().Entries(), nil),
+
+			busy:    ui.NewSignal(false),
+			proxyOn: ui.NewSignal(options.Proxy != nil && options.Proxy.Active()),
+			tunOn:   ui.NewSignal(options.TUN != nil && options.TUN.Active()),
+
+			socksAddr:    ui.NewSignal(socksAddr),
+			socksEnabled: ui.NewSignal(socksEnabled),
+			socksErr:     ui.NewSignal(socksErr),
+
+			appsTabID:           ui.NewSignal(initialTab),
+			appsSearch:          ui.NewSignal(""),
+			appsFilter:          ui.NewSignal("all"),
+			form:                ui.NewSignal[*profileModalState](nil),
+			deleteTarget:        ui.NewSignal[*store.Profile](nil),
+			loginPasswordTarget: ui.NewSignal(""),
+
+			challengeOpen:      ui.NewSignal(initialChallengeID != ""),
+			challengeProfileID: ui.NewSignal(initialChallengeID),
+			quitOpen:           ui.NewSignal(false),
+
+			autoScrollLogs: ui.NewSignal(true),
+			logsLevel:      ui.NewSignal(""),
+			logsSearch:     ui.NewSignal(""),
+
+			overrideFormat:      ui.NewSignal(string(routing.OverrideYAML)),
+			overrideScopeLabel:  ui.NewSignal(overrideScopeAllLabel),
+			overrideProxyName:   ui.NewSignal("nelan"),
+			overrideNoResolve:   ui.NewSignal(true),
+			overrideComments:    ui.NewSignal(true),
+			overrideOnlyEnabled: ui.NewSignal(true),
+			overrideOnlyOnline:  ui.NewSignal(true),
+			overrideTestInput:   ui.NewSignal(""),
+			overrideTestResult:  ui.NewSignalFunc[*app.RouteTestResult](nil, nil),
+		}
+
 		ctx, cancel := context.WithCancel(context.Background())
 		w.ctx = ctx
 		ui.OnCleanup(cancel)
-		go func() {
-			for {
-				select {
-				case <-service.Changes():
-					state := service.State()
+
+		if options.Controller != nil {
+			options.Controller.bind(
+				func() {
 					c.Post(func() {
 						if ctx.Err() == nil {
-							w.state.Set(state)
+							w.quitOpen.Set(true)
 						}
 					})
-				case <-ctx.Done():
-					return
-				}
-			}
-		}()
+				},
+				func(profileID string) {
+					c.Post(func() {
+						if ctx.Err() != nil {
+							return
+						}
+						if profileID != "" {
+							p := lookup(w.service.State(), profileID)
+							if p.Pending != nil {
+								w.challengeProfileID.Set(profileID)
+								w.challengeOpen.Set(true)
+								return
+							}
+						}
+						w.activePage.Set(PageHome)
+					})
+				},
+				func() {
+					if ctx.Err() == nil {
+						w.postNetworkState(c)
+					}
+				},
+			)
+			ui.OnCleanup(options.Controller.unbind)
+		}
+
+		go w.watchBackend(c, ctx)
+
 		w.render()
 	}
+}
+
+func (w *workspace) watchBackend(c *ui.Context, ctx context.Context) {
+	stateCh := w.service.Changes()
+	logCh := w.service.Logs().Changes()
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	lastStats := w.stats.Peek()
+
+	for {
+		select {
+		case <-stateCh:
+			next := w.service.State()
+			lastStats = next.Stats
+			c.Post(func() {
+				if ctx.Err() != nil {
+					return
+				}
+				prev := w.state.Peek()
+				w.state.Set(next)
+				w.stats.Set(next.Stats)
+				w.handleStateTransition(prev, next, c)
+			})
+		case <-logCh:
+			entries := w.service.Logs().Entries()
+			c.Post(func() {
+				if ctx.Err() == nil {
+					w.logs.Set(entries)
+				}
+			})
+		case <-ticker.C:
+			cur := w.service.Stats()
+			if cur != lastStats {
+				lastStats = cur
+				c.Post(func() {
+					if ctx.Err() == nil {
+						w.stats.Set(cur)
+					}
+				})
+			}
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
+func (w *workspace) handleStateTransition(prev, next app.State, c *ui.Context) {
+	prevByID := make(map[string]app.ProfileState, len(prev.Profiles))
+	for _, p := range prev.Profiles {
+		prevByID[p.ID] = p
+	}
+
+	activeChallengeID := w.challengeProfileID.Peek()
+	activeChallengeAlive := false
+
+	for _, p := range next.Profiles {
+		old, hadOld := prevByID[p.ID]
+
+		if hadOld && old.Status != app.Online && p.Status == app.Online {
+			kit.ToastSuccess(c, "接入点「"+p.Name+"」已连接")
+		} else if hadOld && old.Status == app.Connecting && p.Status == app.Offline && p.Problem != "" {
+			kit.ToastError(c, "接入点「"+p.Name+"」连接失败："+p.Problem)
+		}
+
+		if p.Pending != nil {
+			hadPrompt := hadOld && old.Pending != nil
+			if (!hadPrompt && activeChallengeID == "") || (p.ID == activeChallengeID) {
+				activeChallengeID = p.ID
+				w.challengeProfileID.Set(p.ID)
+				w.challengeOpen.Set(true)
+			}
+		}
+
+		if p.ID == activeChallengeID {
+			activeChallengeAlive = true
+			if p.Status == app.Online || p.Status == app.Offline {
+				w.challengeProfileID.Set("")
+				w.challengeOpen.Set(false)
+				activeChallengeID = ""
+			}
+		}
+	}
+
+	if activeChallengeID != "" && !activeChallengeAlive {
+		w.challengeProfileID.Set("")
+		w.challengeOpen.Set(false)
+	}
+
+	// Keep Apps tab selection valid across additions/removals.
+	curTab := w.appsTabID.Peek()
+	tabValid := false
+	for _, p := range next.Profiles {
+		if p.ID == curTab {
+			tabValid = true
+			break
+		}
+	}
+	if !tabValid {
+		w.appsTabID.Set(pickDefaultAppsTab(next, ""))
+	}
+
+	curScope := w.overrideScopeLabel.Peek()
+	if curScope != "" && curScope != overrideScopeAllLabel {
+		scopeValid := false
+		for _, p := range next.Profiles {
+			if p.Name == curScope {
+				scopeValid = true
+				break
+			}
+		}
+		if !scopeValid {
+			w.overrideScopeLabel.Set(overrideScopeAllLabel)
+		}
+	}
+}
+
+func pickDefaultAppsTab(state app.State, preferred string) string {
+	if preferred != "" {
+		for _, p := range state.Profiles {
+			if p.ID == preferred {
+				return preferred
+			}
+		}
+	}
+	for _, p := range state.Profiles {
+		if p.Status == app.Online {
+			return p.ID
+		}
+	}
+	if len(state.Profiles) > 0 {
+		return state.Profiles[0].ID
+	}
+	return ""
+}
+
+func (w *workspace) openNewProfileModal() {
+	w.form.Set(&profileModalState{
+		Profile: store.Profile{
+			ID:       rand.Text(),
+			Method:   "auth/psw",
+			Remember: true,
+		},
+		IsNew: true,
+	})
+}
+
+func (w *workspace) focusActiveSearch() {
+	switch w.activePage.Peek() {
+	case PageApps:
+		if w.appsSearchEl.Valid() {
+			w.appsSearchEl.Focus()
+		}
+	case PageOverride:
+		if w.overrideSearchEl.Valid() {
+			w.overrideSearchEl.Focus()
+		}
+	case PageLogs:
+		if w.logsSearchEl.Valid() {
+			w.logsSearchEl.Focus()
+		}
+	}
+}
+
+func (w *workspace) render() {
+	ui.Shortcut(ui.Cmd, ui.Key1, func() { w.activePage.Set(PageHome) })
+	ui.Shortcut(ui.Cmd, ui.Key2, func() { w.activePage.Set(PageApps) })
+	ui.Shortcut(ui.Cmd, ui.Key3, func() { w.activePage.Set(PageOverride) })
+	ui.Shortcut(ui.Cmd, ui.Key4, func() { w.activePage.Set(PageLogs) })
+	ui.Shortcut(ui.Cmd, ui.Key5, func() { w.activePage.Set(PageSettings) })
+	ui.Shortcut(ui.Cmd, ui.KeyB, func() { w.sidebarCollapsed.Set(!w.sidebarCollapsed.Peek()) })
+	ui.Shortcut(ui.Cmd, ui.KeyN, func() {
+		if w.form.Peek() == nil {
+			w.openNewProfileModal()
+		}
+	})
+	ui.Shortcut(ui.Cmd, ui.KeyF, w.focusActiveSearch)
+
+	ui.Box().Style(
+		style.Width(style.Fill),
+		style.Height(style.Fill),
+		style.Background(kit.Tokens.WindowBg),
+	).Children(func() {
+		ui.Row().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
+			w.renderSidebar()
+			ui.Box().Style(
+				style.Grow(1),
+				style.MinWidth(0),
+				style.Height(style.Fill),
+				style.PaddingTop(12),
+				style.PaddingRight(12),
+				style.PaddingBottom(12),
+				style.PaddingLeft(2),
+			).Children(func() {
+				kit.FloatingMainCard(func() {
+					ui.DynamicOn(w.activePage.Get, func(page PageID) {
+						switch page {
+						case PageApps:
+							w.renderAppsPage()
+						case PageOverride:
+							w.renderOverridePage()
+						case PageLogs:
+							w.renderLogsPage()
+						case PageSettings:
+							w.renderSettingsPage()
+						default:
+							w.renderHomePage()
+						}
+					})
+				}, style.Width(style.Fill), style.Height(style.Fill), style.Padding(0), style.Gap(0), style.Overflow(style.Clip))
+			})
+		})
+
+		kit.MountToastViewport()
+	})
+
+	w.renderProfileModal()
+	w.renderDeleteProfileModal()
+	w.renderLoginPasswordModal()
+	w.renderChallengeModal()
+	w.renderQuitModal()
+}
+
+type filterOption struct {
+	id    string
+	label string
+	key   string
+}
+
+func pageHeader(left, right func()) {
+	ui.Row().Style(
+		style.Width(style.Fill),
+		style.MinHeight(64),
+		style.PaddingTop(18),
+		style.PaddingBottom(14),
+		style.PaddingX(24),
+		style.Align(style.Center),
+		style.Gap(12),
+		style.NoShrink(true),
+	).Children(func() {
+		ui.Row().Style(style.Grow(1), style.MinWidth(0), style.Align(style.Center), style.Gap(10)).Children(left)
+		if right != nil {
+			ui.Row().Style(style.Align(style.Center), style.Gap(8), style.NoShrink(true)).Children(right)
+		}
+	})
+	ui.Divider()
+}
+
+func renderFilterPills(selected *ui.Signal[string], options []filterOption) {
+	ui.Row().Style(style.Align(style.Center), style.Gap(6), style.NoShrink(true)).Children(func() {
+		for _, opt := range options {
+			o := opt
+			isActive := func() bool { return selected.Get() == o.id }
+			ui.ButtonBase().
+				Role(ui.RoleRadio).
+				Label(o.label).
+				Key(o.key).
+				Checked(isActive).
+				BaseStyle(filterPillBaseStyle).
+				OnClick(func() { selected.Set(o.id) }).
+				Children(func() {
+					ui.Text(o.label).Style(style.SingleLine(true), style.NoWrap(true))
+				})
+		}
+	})
+}
+
+func renderCopyButton(key, initialLabel string, disabled func() bool, getText func() (string, string)) ui.Element {
+	c := ui.Current()
+	copied := ui.NewSignal(false)
+	var resetTimer func()
+	ui.OnCleanup(func() {
+		if resetTimer != nil {
+			resetTimer()
+		}
+	})
+
+	return kit.Button(func() string {
+		if copied.Get() {
+			return "已复制"
+		}
+		return initialLabel
+	},
+		kit.WithVariant(kit.ButtonSecondary),
+		kit.WithSize(kit.SizeSM),
+		kit.WithDynamicIcon(func() *ui.SVG {
+			if copied.Get() {
+				return kit.IconCheck
+			}
+			return kit.IconCopy
+		}),
+		kit.WithKey(key),
+		kit.WithDisabled(disabled),
+		kit.WithOnClick(func() {
+			text, toastMsg := getText()
+			if text == "" {
+				return
+			}
+			c.Clipboard().SetText(text)
+			if resetTimer != nil {
+				resetTimer()
+			}
+			copied.Set(true)
+			resetTimer = c.After(1500*time.Millisecond, func() {
+				copied.Set(false)
+			})
+			if toastMsg != "" {
+				kit.ToastSuccess(c, toastMsg)
+			}
+		}),
+	)
 }
 
 func (w *workspace) run(action func() error, done func()) {
 	if w.busy.Peek() {
 		return
 	}
-	w.failure.Set("")
 	w.busy.Set(true)
 	c := ui.Current()
 	go func() {
@@ -107,7 +679,7 @@ func (w *workspace) run(action func() error, done func()) {
 			}
 			w.busy.Set(false)
 			if err != nil {
-				w.failure.Set(err.Error())
+				kit.ToastError(c, err.Error())
 				return
 			}
 			if done != nil {
@@ -117,102 +689,22 @@ func (w *workspace) run(action func() error, done func()) {
 	}()
 }
 
-func lookup(state app.State, id string) app.ProfileState {
-	for _, profile := range state.Profiles {
-		if profile.ID == id {
-			return profile
-		}
+func (w *workspace) startConnect(id string) {
+	p := lookup(w.state.Peek(), id)
+	if p.ID == "" {
+		return
 	}
-	return app.ProfileState{}
-}
-
-func (w *workspace) render() {
-	c := ui.Current()
-	ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.Background(style.Palette.Background)).Children(func() {
-		ui.Row().Style(fillRow, style.PaddingX(24), style.PaddingY(16)).Children(func() {
-			ui.Text("Mingin").Style(heading)
-			ui.Text(func() string {
-				online := 0
-				for _, p := range w.state.Get().Profiles {
-					if p.Status == app.Online {
-						online++
-					}
-				}
-				return fmt.Sprintf("%d 个在线", online)
-			}).Style(muted, style.Grow(1))
-			if w.options.Proxy != nil {
-				ui.Button(func() string {
-					if w.proxyOn.Get() {
-						return "关闭系统代理"
-					}
-					return "启用系统代理"
-				}).Disabled(w.busy).OnClick(w.toggleSystemProxy)
-			}
-			if w.options.TUN != nil {
-				ui.Button(func() string {
-					if w.tunOn.Get() {
-						return "关闭 TUN"
-					}
-					return "启用 TUN"
-				}).Disabled(w.busy).OnClick(w.toggleTUN)
-			}
-			if w.socks == "" {
-				ui.Text("SOCKS5 未能监听 " + network.DefaultSOCKSAddress).Style(muted)
-			} else {
-				ui.Text("SOCKS5  " + w.socks).Style(muted)
-				ui.Button("复制地址").OnClick(func() { c.Clipboard().SetText("socks5://" + w.socks) })
-			}
-		})
-		ui.Divider()
-		if w.options.TUN != nil {
-			ui.Show(w.tunOn, func() {
-				ui.Text("TUN 转发 IPv4 TCP。接入点或应用变更后，重新启用 TUN 可更新系统路由。").Style(muted, style.PaddingX(24), style.PaddingY(8))
-			})
-		}
-		ui.Row().Style(style.Width(style.Fill), style.Height(style.Fill), style.Grow(1)).Children(func() {
-			w.sidebar()
-			ui.Divider()
-			ui.ScrollView().Style(style.Grow(1), style.MinWidth(0), style.Height(style.Fill)).Children(func() {
-				ui.Column().Style(style.Width(style.Fill), style.Padding(24), style.Gap(16)).Children(func() {
-					if w.options.StartupError != "" {
-						ui.Text(w.options.StartupError)
-					}
-					ui.Show(func() bool { return w.failure.Get() != "" && w.form.Get() == nil }, func() {
-						ui.Text(w.failure)
-					})
-					w.conflict()
-					ui.DynamicOn(func() string { return w.selected.Get() }, func(id string) {
-						if id == "" {
-							ui.Text("添加第一个接入点").Style(heading)
-							ui.Text("准备好 aTrust 网关地址和登录账号后，即可连接内网应用。").Style(muted)
-							return
-						}
-						w.detail(id)
-					})
-				})
-			})
-		})
-	})
-	w.profileForm()
-	ui.Dialog(w.remove, func(panel ui.Element) {
-		panel.Style(style.Padding(20), style.Gap(14), style.Width(330)).Children(func() {
-			ui.Text("删除接入点？").Style(heading)
-			ui.Text("此操作会移除该接入点的配置和已保存的凭据。").Style(muted)
-			ui.Row().Style(fillRow).Children(func() {
-				ui.Button("取消").OnClick(func() { w.remove.Set(false) })
-				ui.Button("删除").Disabled(w.busy).OnClick(func() {
-					id := w.selected.Peek()
-					w.run(func() error { return w.service.DeleteProfile(id) }, func() {
-						w.remove.Set(false)
-						w.selected.Set("")
-					})
-				})
-			})
-		})
-	})
+	if p.Method == "auth/psw" && !w.service.HasSavedPassword(id) {
+		w.loginPasswordTarget.Set(id)
+		return
+	}
+	w.run(func() error { return w.service.Connect(id, "") }, nil)
 }
 
 func (w *workspace) toggleSystemProxy() {
+	if w.options.Proxy == nil {
+		return
+	}
 	enabled := !w.proxyOn.Peek()
 	c := ui.Current()
 	w.run(func() error {
@@ -232,10 +724,19 @@ func (w *workspace) toggleSystemProxy() {
 			err = errors.Join(err, w.options.TUN.Set(restore, true))
 		}
 		return err
-	}, nil)
+	}, func() {
+		if enabled {
+			kit.ToastSuccess(c, "系统代理已启用")
+		} else {
+			kit.ToastInfo(c, "系统代理已关闭")
+		}
+	})
 }
 
 func (w *workspace) toggleTUN() {
+	if w.options.TUN == nil {
+		return
+	}
 	enabled := !w.tunOn.Peek()
 	c := ui.Current()
 	w.run(func() error {
@@ -255,7 +756,13 @@ func (w *workspace) toggleTUN() {
 			err = errors.Join(err, w.options.Proxy.Set(restore, true))
 		}
 		return err
-	}, nil)
+	}, func() {
+		if enabled {
+			kit.ToastSuccess(c, "TUN 模式已启用")
+		} else {
+			kit.ToastInfo(c, "TUN 模式已关闭")
+		}
+	})
 }
 
 func (w *workspace) postNetworkState(c *ui.Context) {
@@ -269,270 +776,93 @@ func (w *workspace) postNetworkState(c *ui.Context) {
 	})
 }
 
-func (w *workspace) sidebar() {
-	ui.Column().Style(style.Width(225), style.Height(style.Fill), style.Padding(16), style.Gap(12)).Children(func() {
-		ui.Row().Style(fillRow).Children(func() {
-			ui.Text("接入点").Style(section, style.Grow(1))
-			ui.Button("添加").OnClick(func() {
-				w.failure.Set("")
-				w.form.Set(&store.Profile{ID: rand.Text(), Method: "auth/psw"})
-			})
-		})
-		ui.ScrollView().Style(style.Width(style.Fill), style.Grow(1)).Children(func() {
-			ui.Column().Style(style.Width(style.Fill), style.Gap(8)).Children(func() {
-				ui.For(func() []string {
-					profiles := w.state.Get().Profiles
-					ids := make([]string, 0, len(profiles))
-					for _, profile := range profiles {
-						ids = append(ids, profile.ID)
-					}
-					return ids
-				}, func(id string) string { return id }, func(id string) {
-					ui.Button(func() string {
-						p := lookup(w.state.Get(), id)
-						return p.Name + " · " + string(p.Status)
-					}).Style(style.Width(style.Fill), style.When(func() bool { return w.selected.Get() == id }, style.Background(style.Palette.Surface), style.BorderColor(style.Palette.Accent), style.BorderWidth(1))).OnClick(func() {
-						w.selected.Set(id)
-						w.failure.Set("")
-					})
-				})
-			})
-		})
-	})
+func (w *workspace) applySOCKSSettings(next store.Settings) error {
+	if w.options.SOCKS != nil {
+		err := w.options.SOCKS.Apply(next)
+		w.socksAddr.Set(w.options.SOCKS.Address())
+		w.socksEnabled.Set(w.options.SOCKS.Enabled())
+		w.socksErr.Set(w.options.SOCKS.Error())
+		return err
+	}
+	if next.IsSOCKSEnabled() {
+		w.socksAddr.Set(net.JoinHostPort(next.ListenAddress, strconv.Itoa(next.SOCKSPort)))
+		w.socksEnabled.Set(true)
+		w.socksErr.Set("")
+	} else {
+		w.socksAddr.Set("")
+		w.socksEnabled.Set(false)
+		w.socksErr.Set("")
+	}
+	return nil
 }
 
-func (w *workspace) profileForm() {
-	ui.DialogFor(w.form, func(profile *store.Profile, panel ui.Element) {
-		name := ui.NewSignal(profile.Name)
-		gateway := ui.NewSignal(profile.Gateway)
-		username := ui.NewSignal(profile.Username)
-		domain := ui.NewSignal(profile.Domain)
-		phone := ui.NewSignal(profile.Phone)
-		remember := ui.NewSignal(profile.Remember)
-		labels := make([]string, 0, len(loginMethods))
-		index := 0
-		for i, choice := range loginMethods {
-			labels = append(labels, choice.label)
-			if choice.id == profile.Method {
-				index = i
-			}
-		}
-		method := ui.NewSignal(labels[index])
-		panel.Style(style.Padding(22), style.Width(430), style.Gap(10)).Children(func() {
-			ui.Text("接入点设置").Style(heading)
-			ui.TextInput(name).Placeholder("名称").Label("名称").Style(style.Width(style.Fill))
-			ui.TextInput(gateway).Placeholder("vpn.example.com").Label("网关地址").Style(style.Width(style.Fill))
-			ui.Select(method, labels).Label("认证方式")
-			ui.Show(func() bool { return method.Get() == labels[0] }, func() {
-				ui.TextInput(username).Placeholder("账号").Label("账号").Style(style.Width(style.Fill))
-			})
-			ui.Show(func() bool { return method.Get() == labels[1] }, func() {
-				ui.TextInput(phone).Placeholder("手机号").Label("手机号").Style(style.Width(style.Fill))
-			})
-			ui.TextInput(domain).Placeholder("认证域（可选）").Label("认证域").Style(style.Width(style.Fill))
-			ui.Checkbox(remember, "在系统凭据库中记住登录信息")
-			ui.Show(func() bool { return w.failure.Get() != "" }, func() { ui.Text(w.failure) })
-			ui.Row().Style(fillRow).Children(func() {
-				ui.Button("取消").Disabled(w.busy).OnClick(func() { w.form.Set(nil); w.failure.Set("") })
-				ui.PrimaryButton("保存接入点").Disabled(w.busy).OnClick(func() {
-					selected := loginMethods[slices.Index(labels, method.Peek())]
-					next := store.Profile{ID: profile.ID, Name: name.Peek(), Gateway: gateway.Peek(), Username: username.Peek(), Domain: domain.Peek(), Phone: phone.Peek(), Method: selected.id, Remember: remember.Peek()}
-					w.run(func() error { return w.service.SaveProfile(next) }, func() {
-						w.form.Set(nil)
-						w.selected.Set(next.ID)
-					})
-				})
-			})
-		})
-	})
-}
-
-func (w *workspace) conflict() {
-	ui.DynamicOn(func() *routing.Conflict { return w.state.Get().Conflict }, func(conflict *routing.Conflict) {
-		if conflict == nil {
-			return
-		}
-		ui.Column().Style(style.Width(style.Fill), style.Gap(10), style.Padding(14), style.Radius(8), style.BorderWidth(1), style.BorderColor(style.Palette.Border)).Children(func() {
-			ui.Text("为冲突目标指定接入点").Style(section)
-			ui.Text(conflict.Target.Address()).Style(muted)
-			ui.Row().Style(fillRow).Children(func() {
-				for _, id := range conflict.Candidates {
-					ui.Button(func() string { return lookup(w.state.Get(), id).Name }).Disabled(w.busy).OnClick(func() {
-						w.run(func() error { return w.service.Choose(conflict.Target, id) }, nil)
-					})
-				}
-			})
-		})
-	})
-}
-
-func (w *workspace) detail(id string) {
-	profile := func() app.ProfileState { return lookup(w.state.Get(), id) }
-	ui.Text(func() string { return profile().Name }).Style(heading)
-	ui.Text(func() string { return profile().Gateway + " · " + string(profile().Status) }).Style(muted)
-	ui.Show(func() bool { return profile().Problem != "" }, func() {
-		ui.Text(func() string { return profile().Problem })
-	})
-	ui.DynamicOn(func() app.Status { return profile().Status }, func(status app.Status) {
-		switch status {
-		case app.Offline:
-			passphrase := ui.NewSignal("")
-			ui.Show(func() bool { return profile().Method == "auth/psw" }, func() {
-				ui.TextInput(passphrase).Password(true).Placeholder("密码").Label("密码").Style(style.Width(style.Fill))
-			})
-			ui.Row().Style(fillRow).Children(func() {
-				ui.PrimaryButton("登录").Disabled(w.busy).OnClick(func() {
-					value := passphrase.Peek()
-					passphrase.Set("")
-					w.run(func() error { return w.service.Connect(id, value) }, nil)
-				})
-				ui.Button("编辑").OnClick(func() {
-					current := lookup(w.state.Peek(), id).Profile
-					w.failure.Set("")
-					w.form.Set(&current)
-				})
-				ui.Button("删除…").OnClick(func() { w.remove.Set(true) })
-				ui.Show(func() bool { return profile().Remember }, func() {
-					ui.Button("清除登录信息").Disabled(w.busy).OnClick(func() { w.run(func() error { return w.service.Disconnect(id, true) }, nil) })
-				})
-			})
-		case app.Connecting:
-			ui.Button("取消登录").OnClick(func() { w.run(func() error { return w.service.Disconnect(id, false) }, nil) })
-		case app.Online:
-			ui.Row().Style(fillRow).Children(func() {
-				ui.Button("断开").Disabled(w.busy).OnClick(func() { w.run(func() error { return w.service.Disconnect(id, false) }, nil) })
-				ui.Button("退出登录").Disabled(w.busy).OnClick(func() { w.run(func() error { return w.service.Disconnect(id, true) }, nil) })
-			})
-		}
-	})
-	ui.DynamicOn(func() uint64 {
-		if prompt := profile().Pending; prompt != nil {
-			return prompt.ID
-		}
-		return 0
-	}, func(promptID uint64) {
-		if promptID != 0 {
-			w.challenge(id, lookup(w.state.Peek(), id).Pending)
-		}
-	})
-	ui.Divider()
-	ui.Text("应用").Style(section)
-	ui.Show(func() bool { return len(profile().Resources) == 0 }, func() {
-		ui.Text(func() string {
-			if profile().Status == app.Online {
-				return "网关没有发布可用应用。"
-			}
-			return "登录后查看网关发布的应用。"
-		}).Style(muted)
-	})
-	ui.For(func() []string {
-		seen := make(map[string]bool)
-		var ids []string
-		for _, r := range profile().Resources {
-			if !seen[r.AppID] {
-				seen[r.AppID] = true
-				ids = append(ids, r.AppID)
-			}
-		}
-		slices.Sort(ids)
-		return ids
-	}, func(id string) string { return id }, func(appID string) {
-		ui.Row().Style(fillRow, style.PaddingY(8)).Children(func() {
-			ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(3)).Children(func() {
-				ui.Text(appID).Style(section)
-				ui.Text(func() string { return addresses(profile().Resources, appID) }).Style(muted)
-			})
-			ui.Button(func() string {
-				if profile().Disabled[appID] {
-					return "启用"
-				}
-				return "停用"
-			}).Disabled(w.busy).OnClick(func() {
-				enabled := lookup(w.state.Peek(), id).Disabled[appID]
-				w.run(func() error { return w.service.SetEnabled(id, appID, enabled) }, nil)
-			})
-		})
-		ui.Divider()
-	})
-}
-
-func addresses(resources []routing.Resource, id string) string {
-	var values []string
-	for _, r := range resources {
-		if r.AppID != id {
-			continue
-		}
-		host := r.Domain
-		if host == "" {
-			host = r.First.String()
-			if r.First != r.Last {
-				host += " – " + r.Last.String()
-			}
-		}
-		ports := strconv.Itoa(int(r.FirstPort))
-		if r.FirstPort != r.LastPort {
-			ports += "–" + strconv.Itoa(int(r.LastPort))
-		}
-		value := host + " · " + ports + " " + r.Protocol
-		if !slices.Contains(values, value) {
-			values = append(values, value)
+func lookup(state app.State, id string) app.ProfileState {
+	for _, profile := range state.Profiles {
+		if profile.ID == id {
+			return profile
 		}
 	}
-	return strings.Join(values, "\n")
+	return app.ProfileState{}
 }
 
-func (w *workspace) challenge(id string, prompt *app.Prompt) {
-	challenge := prompt.Challenge
-	text := ui.NewSignal("")
-	var points [][2]int
-	var imageWidth, imageHeight int
-	ui.Column().Style(style.Width(style.Fill), style.Padding(14), style.Gap(9), style.Radius(8), style.BorderWidth(1), style.BorderColor(style.Palette.Border)).Children(func() {
-		ui.Text("完成登录验证").Style(section)
-		if challenge.Message != "" {
-			ui.Text(challenge.Message).Style(muted)
+func countOnline(state app.State) int {
+	n := 0
+	for _, p := range state.Profiles {
+		if p.Status == app.Online {
+			n++
 		}
-		if len(challenge.Image) > 0 {
-			bitmap, err := ui.DecodeBitmap(challenge.Image)
-			if err == nil {
-				width, height := ui.ImageSize(bitmap)
-				imageWidth, imageHeight = int(width), int(height)
-				if width > 320 {
-					height = height * 320 / width
-					width = 320
-				}
-				image := ui.Image(bitmap).Style(style.Width(width), style.Height(height))
-				if challenge.Kind == "click-captcha" {
-					count := ui.NewSignal(0)
-					image.OnPointer(func(event ui.PointerEvent) {
-						if event.Kind == ui.PointerPress && event.Button == 0 && event.X >= 0 && event.X < width && event.Y >= 0 && event.Y < height {
-							points = append(points, [2]int{int(event.X * float32(imageWidth) / width), int(event.Y * float32(imageHeight) / height)})
-							count.Set(len(points))
-						}
-					})
-					ui.Textf("已选 %d 处", count).Style(muted)
-					ui.Button("重选").OnClick(func() { points = nil; count.Set(0) })
-				}
-			} else {
-				ui.Text("无法显示验证码图片，请重新登录。")
-			}
+	}
+	return n
+}
+
+func methodLabelFor(id string) string {
+	for _, m := range loginMethods {
+		if m.id == id {
+			return m.label
 		}
-		if challenge.Kind == "external" {
-			c := ui.Current()
-			ui.Button("打开浏览器").OnClick(func() { c.OpenURL(challenge.URL) })
+	}
+	if id == "" {
+		return loginMethods[0].label
+	}
+	return id
+}
+
+func methodIDFor(label string) string {
+	for _, m := range loginMethods {
+		if m.label == label {
+			return m.id
 		}
-		if challenge.Kind != "click-captcha" {
-			label := "验证码"
-			if challenge.Kind == "external" {
-				label = "认证完成后的回调地址"
-			}
-			ui.TextInput(text).Password(true).Placeholder(label).Label(label).Style(style.Width(style.Fill))
+	}
+	return loginMethods[0].id
+}
+
+func formatConflictCandidates(state app.State, conflict *routing.Conflict) []string {
+	if conflict == nil {
+		return nil
+	}
+	out := make([]string, 0, len(conflict.Candidates))
+	for _, id := range conflict.Candidates {
+		if p := lookup(state, id); p.ID != "" {
+			out = append(out, id)
 		}
-		ui.PrimaryButton("提交验证").OnClick(func() {
-			if (challenge.Kind == "click-captcha" && len(points) == 0) || (challenge.Kind != "click-captcha" && strings.TrimSpace(text.Peek()) == "") {
-				return
-			}
-			w.service.Answer(id, prompt.ID, atrust.Answer{Text: strings.TrimSpace(text.Peek()), Points: slices.Clone(points), Width: imageWidth, Height: imageHeight})
-			text.Set("")
-		})
-	})
+	}
+	return out
+}
+
+func formatMethodSummary(p store.Profile) string {
+	label := methodLabelFor(p.Method)
+	switch p.Method {
+	case "auth/smsCheckCode":
+		if strings.TrimSpace(p.Phone) != "" {
+			return label + " · " + p.Phone
+		}
+	default:
+		if strings.TrimSpace(p.Username) != "" {
+			return label + " · " + p.Username
+		}
+	}
+	if strings.TrimSpace(p.Domain) != "" {
+		return label + " · " + p.Domain
+	}
+	return label
 }

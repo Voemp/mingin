@@ -6,20 +6,85 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
-	"mingin/internal/routing"
+	"nelan/internal/routing"
 )
 
+const (
+	RoutingModeSplit        = "split"
+	RoutingModeBypassDirect = "bypass_direct"
+	RoutingModeOnlyApps     = "only_apps"
+
+	DefaultListenAddress              = "127.0.0.1"
+	DefaultSOCKSPort                  = 1080
+	DefaultHealthCheckIntervalSeconds = 60
+	MinHealthCheckIntervalSeconds     = 15
+	MaxHealthCheckIntervalSeconds     = 3600
+)
+
+type Settings struct {
+	ListenAddress              string `json:"listen_address,omitempty"`
+	SOCKSPort                  int    `json:"socks_port,omitempty"`
+	SOCKSEnabled               *bool  `json:"socks_enabled,omitempty"`
+	HealthCheckIntervalSeconds int    `json:"health_check_interval_seconds,omitempty"`
+	RoutingMode                string `json:"routing_mode,omitempty"`
+	AutoReconnect              *bool  `json:"auto_reconnect,omitempty"`
+}
+
+func BoolPtr(v bool) *bool { return &v }
+
+func DefaultSettings() Settings {
+	return Settings{
+		ListenAddress:              DefaultListenAddress,
+		SOCKSPort:                  DefaultSOCKSPort,
+		SOCKSEnabled:               BoolPtr(true),
+		HealthCheckIntervalSeconds: DefaultHealthCheckIntervalSeconds,
+		RoutingMode:                RoutingModeSplit,
+		AutoReconnect:              BoolPtr(true),
+	}
+}
+
+func NormalizeSettings(s Settings) Settings {
+	s.ListenAddress = strings.TrimSpace(s.ListenAddress)
+	if s.ListenAddress == "" {
+		s.ListenAddress = DefaultListenAddress
+	}
+	if s.SOCKSPort < 1 || s.SOCKSPort > 65535 {
+		s.SOCKSPort = DefaultSOCKSPort
+	}
+	s.SOCKSEnabled = BoolPtr(s.IsSOCKSEnabled())
+	if s.HealthCheckIntervalSeconds < MinHealthCheckIntervalSeconds || s.HealthCheckIntervalSeconds > MaxHealthCheckIntervalSeconds {
+		s.HealthCheckIntervalSeconds = DefaultHealthCheckIntervalSeconds
+	}
+	switch s.RoutingMode {
+	case RoutingModeSplit, RoutingModeBypassDirect, RoutingModeOnlyApps:
+	default:
+		s.RoutingMode = RoutingModeSplit
+	}
+	s.AutoReconnect = BoolPtr(s.IsAutoReconnect())
+	return s
+}
+
+func (s Settings) IsSOCKSEnabled() bool {
+	return s.SOCKSEnabled == nil || *s.SOCKSEnabled
+}
+
+func (s Settings) IsAutoReconnect() bool {
+	return s.AutoReconnect == nil || *s.AutoReconnect
+}
+
 type Profile struct {
-	ID       string          `json:"id"`
-	Name     string          `json:"name"`
-	Gateway  string          `json:"gateway"`
-	Method   string          `json:"method"`
-	Username string          `json:"username,omitempty"`
-	Domain   string          `json:"domain,omitempty"`
-	Phone    string          `json:"phone,omitempty"`
-	Remember bool            `json:"remember,omitempty"`
-	Disabled map[string]bool `json:"disabled,omitempty"`
+	ID        string          `json:"id"`
+	Name      string          `json:"name"`
+	Gateway   string          `json:"gateway"`
+	Method    string          `json:"method"`
+	Username  string          `json:"username,omitempty"`
+	Domain    string          `json:"domain,omitempty"`
+	Phone     string          `json:"phone,omitempty"`
+	Remember  bool            `json:"remember,omitempty"`
+	AutoLogin bool            `json:"auto_login,omitempty"`
+	Disabled  map[string]bool `json:"disabled,omitempty"`
 }
 
 type Choice struct {
@@ -31,12 +96,13 @@ type Config struct {
 	Version  int       `json:"version"`
 	Profiles []Profile `json:"profiles"`
 	Choices  []Choice  `json:"choices,omitempty"`
+	Settings Settings  `json:"settings,omitempty"`
 }
 
 func Load(path string) (Config, error) {
 	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
-		return Config{Version: 1}, nil
+		return Config{Version: 1, Settings: DefaultSettings()}, nil
 	}
 	if err != nil {
 		return Config{}, err
@@ -48,6 +114,7 @@ func Load(path string) (Config, error) {
 	if config.Version != 1 {
 		return Config{}, fmt.Errorf("不支持的配置版本 %d", config.Version)
 	}
+	config.Settings = NormalizeSettings(config.Settings)
 	return config, nil
 }
 
@@ -56,7 +123,7 @@ func Save(path string, config Config) error {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
 	}
-	file, err := os.CreateTemp(dir, ".mingin-*.json")
+	file, err := os.CreateTemp(dir, ".nelan-*.json")
 	if err != nil {
 		return err
 	}

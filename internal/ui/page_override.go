@@ -1,0 +1,539 @@
+package workspace
+
+import (
+	"fmt"
+	"net"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/ui"
+
+	"nelan/internal/app"
+	"nelan/internal/routing"
+	"nelan/internal/store"
+	"nelan/internal/ui/kit"
+)
+
+var overrideFormatTabs = []kit.TabItem{
+	{ID: string(routing.OverrideYAML), Label: "YAML 覆写"},
+	{ID: string(routing.OverrideJS), Label: "JS 脚本"},
+	{ID: string(routing.OverrideRuleSet), Label: "规则集"},
+}
+
+type overrideCodeLine struct {
+	LineNum   int
+	Text      string
+	IsComment bool
+}
+
+var choicePillStyle = style.Of(
+	style.Direction(style.Horizontal),
+	style.Align(style.Center),
+	style.Justify(style.Center),
+	style.Height(24),
+	style.Padding(0, 9),
+	style.Radius(999),
+	style.BorderWidth(1),
+	style.BorderColor(kit.Tokens.Border),
+	style.Background(kit.Tokens.ControlBg),
+	style.TextColor(kit.Tokens.TextSecondary),
+	style.FontSize(11.5),
+	style.FontWeight(style.Medium),
+	style.Cursor(style.CursorPointer),
+	style.NoShrink(true),
+	style.Hover(
+		style.Background(kit.Tokens.DangerSoft),
+		style.BorderColor(kit.Tokens.Danger.Alpha(0.35)),
+		style.TextColor(kit.Tokens.Danger),
+	),
+	style.Pressed(style.Scale(0.97)),
+	kit.PressTransition,
+)
+
+func (w *workspace) renderOverridePage() {
+	c := ui.Current()
+
+	copied := ui.NewSignal(false)
+	var resetCopyTimer func()
+	ui.OnCleanup(func() {
+		if resetCopyTimer != nil {
+			resetCopyTimer()
+		}
+	})
+
+	overrideResult := ui.NewMemo(func() routing.OverrideResult {
+		st := w.state.Get()
+		scopeLabel := w.overrideScopeLabel.Get()
+		profileID := ""
+		if scopeLabel != "" && scopeLabel != overrideScopeAllLabel {
+			for _, p := range st.Profiles {
+				if p.Name == scopeLabel {
+					profileID = p.ID
+					break
+				}
+			}
+		}
+
+		profiles := make([]routing.OverrideProfile, 0, len(st.Profiles))
+		for _, p := range st.Profiles {
+			profiles = append(profiles, routing.OverrideProfile{
+				ID:        p.ID,
+				Name:      p.Name,
+				Online:    p.Status == app.Online,
+				Resources: p.Resources,
+				Disabled:  p.Disabled,
+			})
+		}
+
+		listenHost := "127.0.0.1"
+		listenPort := 1080
+		if addr := w.socksAddr.Get(); addr != "" {
+			if h, pStr, err := net.SplitHostPort(addr); err == nil {
+				if h != "" {
+					listenHost = h
+				}
+				if pNum, err := strconv.Atoi(pStr); err == nil && pNum > 0 {
+					listenPort = pNum
+				}
+			}
+		} else {
+			settings := w.service.Settings()
+			if settings.ListenAddress != "" {
+				listenHost = settings.ListenAddress
+			}
+			if settings.SOCKSPort > 0 {
+				listenPort = settings.SOCKSPort
+			}
+		}
+
+		return routing.GenerateOverride(profiles, routing.OverrideOptions{
+			Format:          routing.OverrideFormat(w.overrideFormat.Get()),
+			ProxyName:       w.overrideProxyName.Get(),
+			ListenHost:      listenHost,
+			ListenPort:      listenPort,
+			ProfileID:       profileID,
+			OnlyEnabled:     w.overrideOnlyEnabled.Get(),
+			OnlyOnline:      w.overrideOnlyOnline.Get(),
+			NoResolve:       w.overrideNoResolve.Get(),
+			IncludeComments: w.overrideComments.Get(),
+		})
+	})
+
+	codeLines := ui.NewMemoFunc(func() []overrideCodeLine {
+		content := strings.TrimRight(overrideResult.Get().Content, "\n")
+		if content == "" {
+			return nil
+		}
+		raw := strings.Split(content, "\n")
+		lines := make([]overrideCodeLine, len(raw))
+		for i, line := range raw {
+			trimmed := strings.TrimSpace(line)
+			lines[i] = overrideCodeLine{
+				LineNum:   i + 1,
+				Text:      line,
+				IsComment: strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, "//"),
+			}
+		}
+		return lines
+	}, slices.Equal)
+
+	runTest := func() {
+		res := w.service.TestRoute(w.overrideTestInput.Peek())
+		w.overrideTestResult.Set(&res)
+	}
+
+	ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.Gap(0)).Children(func() {
+		pageHeader(
+			func() {
+				ui.Text("覆写").Style(kit.TextHeading)
+				kit.Badge(func() string {
+					return formatOverrideStatsBadge(overrideResult.Get())
+				}, kit.ToneAccent, style.FontFeatures("tnum"))
+			},
+			func() {
+				kit.Button(func() string {
+					if copied.Get() {
+						return "已复制"
+					}
+					return "复制覆写"
+				},
+					kit.WithVariant(kit.ButtonPrimary),
+					kit.WithSize(kit.SizeMD),
+					kit.WithDynamicIcon(func() *ui.SVG {
+						if copied.Get() {
+							return kit.IconCheck
+						}
+						return kit.IconCopy
+					}),
+					kit.WithKey("btn-copy-override"),
+					kit.WithOnClick(func() {
+						res := overrideResult.Peek()
+						if res.Content == "" {
+							return
+						}
+						c.Clipboard().SetText(res.Content)
+						if resetCopyTimer != nil {
+							resetCopyTimer()
+						}
+						copied.Set(true)
+						resetCopyTimer = c.After(1500*time.Millisecond, func() {
+							copied.Set(false)
+						})
+						kit.ToastSuccess(c, "已复制"+overrideFormatToastLabel(w.overrideFormat.Peek()))
+					}),
+				)
+			},
+		)
+
+		// Compact controls area.
+		ui.Column().Style(
+			style.Width(style.Fill),
+			style.PaddingTop(14),
+			style.PaddingX(24),
+			style.PaddingBottom(10),
+			style.Gap(10),
+			style.NoShrink(true),
+		).Children(func() {
+			kit.Tabs(w.overrideFormat, func() []kit.TabItem {
+				return overrideFormatTabs
+			}, kit.WithKey("override-format-tabs"), kit.WithAriaLabel("覆写格式"))
+
+			ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(8), style.Wrap(true)).Children(func() {
+				kit.SelectDynamic(w.overrideScopeLabel, func() []string {
+					st := w.state.Get()
+					opts := make([]string, 0, 1+len(st.Profiles))
+					opts = append(opts, overrideScopeAllLabel)
+					for _, p := range st.Profiles {
+						opts = append(opts, p.Name)
+					}
+					return opts
+				},
+					kit.WithSelectWidth(168),
+					kit.WithKey("select-override-scope"),
+					kit.WithAriaLabel("接入点范围"),
+				)
+
+				ui.Box().Style(style.Width(136), style.NoShrink(true)).Children(func() {
+					kit.TextField(w.overrideProxyName,
+						kit.WithPlaceholder("代理名 (nelan)"),
+						kit.WithKey("input-override-proxy-name"),
+						kit.WithAriaLabel("代理节点名称"),
+						kit.WithFullWidth(),
+						kit.WithStyle(style.MinWidth(136), style.Padding(6, 10), style.MinHeight(34)),
+					)
+				})
+
+				renderOverrideTogglePill(w.overrideNoResolve, "no-resolve", "toggle-override-no-resolve")
+				renderOverrideTogglePill(w.overrideComments, "分组注释", "toggle-override-comments")
+				renderOverrideTogglePill(w.overrideOnlyEnabled, "仅已启用", "toggle-override-enabled")
+				renderOverrideTogglePill(w.overrideOnlyOnline, "仅在线", "toggle-override-online")
+			})
+		})
+
+		// Live code preview card.
+		ui.Box().Style(
+			style.Width(style.Fill),
+			style.Grow(1),
+			style.MinHeight(180),
+			style.PaddingX(24),
+			style.PaddingBottom(10),
+		).Children(func() {
+			ui.Column().Style(
+				style.Width(style.Fill),
+				style.Height(style.Fill),
+				style.Radius(12),
+				style.Background(kit.Tokens.SubCardBg),
+				style.BorderWidth(1),
+				style.BorderColor(kit.Tokens.Border),
+				style.Padding(0),
+				style.Gap(0),
+				style.Overflow(style.Clip),
+			).Children(func() {
+				ui.Row().Style(
+					style.Width(style.Fill),
+					style.Padding(8, 14),
+					style.Align(style.Center),
+					style.Justify(style.SpaceBetween),
+					style.Gap(8),
+					style.NoShrink(true),
+				).Children(func() {
+					ui.Text(func() string {
+						return overrideFormatSubtitle(w.overrideFormat.Get())
+					}).Style(kit.TextCaption, style.SingleLine(true))
+					ui.Text(func() string {
+						return fmt.Sprintf("%d 行", len(codeLines.Get()))
+					}).Style(kit.TextCaption, style.FontFeatures("tnum"), style.SingleLine(true), style.NoShrink(true))
+				})
+				ui.Divider()
+
+				ui.List(codeLines, func(l overrideCodeLine) int { return l.LineNum }, func(l overrideCodeLine, _ ui.ListRow) {
+					textColor := kit.Tokens.TextPrimary
+					if l.IsComment {
+						textColor = kit.Tokens.TextMuted
+					}
+					ui.Row().Style(
+						style.Width(style.Fill),
+						style.Height(20),
+						style.Align(style.Center),
+						style.PaddingX(12),
+						style.Gap(12),
+					).Children(func() {
+						ui.Text(strconv.Itoa(l.LineNum)).Style(
+							style.Width(32),
+							style.TextAlign(style.End),
+							style.Font("monospace"),
+							style.FontSize(11.5),
+							style.FontFeatures("tnum"),
+							style.TextColor(kit.Tokens.TextMuted),
+							style.SingleLine(true),
+							style.NoShrink(true),
+						)
+						ui.Text(l.Text).Style(
+							style.Font("monospace"),
+							style.FontSize(12),
+							style.TextColor(textColor),
+							style.SingleLine(true),
+							style.Grow(1),
+							style.MinWidth(0),
+						)
+					})
+				}).
+					RowHeight(20).
+					Style(style.Width(style.Fill), style.Grow(1), style.MinHeight(0), style.Padding(6, 0)).
+					RowStyle(style.Radius(0))
+			})
+		})
+
+		// Compact inline Route Diagnostics & Saved Conflict Choices.
+		ui.Box().Style(
+			style.Width(style.Fill),
+			style.PaddingX(24),
+			style.PaddingBottom(16),
+			style.NoShrink(true),
+		).Children(func() {
+			kit.Card(func() {
+				ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(8)).Children(func() {
+					ui.Box().Style(style.Grow(1), style.MinWidth(0)).Children(func() {
+						kit.TextField(w.overrideTestInput,
+							kit.WithLeadingIcon(kit.IconSearch),
+							kit.WithPlaceholder("路由测试：输入域名、URL 或 IP:端口（如 gitlab.corp.example.com）"),
+							kit.WithKey("input-route-test"),
+							kit.WithAriaLabel("路由测试目标"),
+							kit.WithOnSubmit(runTest),
+							kit.WithInputRef(&w.overrideSearchEl),
+							kit.WithFullWidth(),
+							kit.WithStyle(style.Padding(6, 12, 6, 34), style.MinHeight(36)),
+						)
+					})
+					kit.Button("测试路由",
+						kit.WithVariant(kit.ButtonSecondary),
+						kit.WithSize(kit.SizeMD),
+						kit.WithKey("btn-run-route-test"),
+						kit.WithOnClick(runTest),
+					)
+				})
+
+				ui.Show(func() bool { return w.overrideTestResult.Get() != nil }, func() {
+					ui.DynamicOn(w.overrideTestResult.Get, func(res *app.RouteTestResult) {
+						if res == nil {
+							return
+						}
+						label, tone := routeVerdictBadge(res.Verdict)
+						ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(8), style.Wrap(true)).Children(func() {
+							kit.StatusBadge(label, tone)
+							ui.Text(formatRouteVerdictText(res)).Style(
+								style.FontSize(12.5),
+								style.TextColor(kit.Tokens.TextSecondary),
+								style.Grow(1),
+								style.MinWidth(160),
+								style.MaxLines(2),
+							)
+
+							if res.Verdict == app.RouteDisabled && res.ProfileID != "" && res.AppID != "" {
+								profileID := res.ProfileID
+								appID := res.AppID
+								kit.Button("立即启用",
+									kit.WithVariant(kit.ButtonSoftAccent),
+									kit.WithSize(kit.SizeSM),
+									kit.WithKey("btn-route-enable-app"),
+									kit.WithDisabled(w.busy),
+									kit.WithOnClick(func() {
+										w.run(func() error {
+											return w.service.SetEnabled(profileID, appID, true)
+										}, func() {
+											kit.ToastSuccess(c, "已启用应用")
+											runTest()
+										})
+									}),
+								)
+							}
+
+							if res.Verdict == app.RouteConflict {
+								target := res.Target
+								ui.Row().Style(style.Align(style.Center), style.Gap(6), style.Wrap(true), style.NoShrink(true)).Children(func() {
+									for _, cand := range res.Candidates {
+										if !cand.Online || cand.Disabled {
+											continue
+										}
+										candID := cand.ProfileID
+										candName := cand.ProfileName
+										if candName == "" {
+											candName = candID
+										}
+										kit.Button(candName,
+											kit.WithVariant(kit.ButtonSoftAccent),
+											kit.WithSize(kit.SizeSM),
+											kit.WithKey("btn-route-choose-"+candID),
+											kit.WithAriaLabel("固定归属到 "+candName),
+											kit.WithDisabled(w.busy),
+											kit.WithOnClick(func() {
+												w.run(func() error {
+													return w.service.SetChoice(target, candID)
+												}, func() {
+													kit.ToastSuccess(c, "已固定归属「"+candName+"」")
+													runTest()
+												})
+											}),
+										)
+									}
+								})
+							}
+						})
+					})
+				})
+
+				ui.Show(func() bool { return len(w.state.Get().Choices) > 0 }, func() {
+					ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(6), style.Wrap(true)).Children(func() {
+						ui.Text("已固定归属：").Style(kit.TextCaption, style.NoShrink(true))
+						ui.For(func() []store.Choice {
+							return w.state.Get().Choices
+						}, func(ch store.Choice) string {
+							return ch.Target.Address() + ":" + ch.ProfileID
+						}, func(ch store.Choice) {
+							choice := ch
+							profileName := lookup(w.state.Peek(), choice.ProfileID).Name
+							if profileName == "" {
+								profileName = choice.ProfileID
+							}
+							pillText := fmt.Sprintf("%s → %s ×", choice.Target.Address(), profileName)
+							ui.ButtonBase().
+								Role(ui.RoleButton).
+								Label("移除路由归属 "+choice.Target.Address()).
+								Key("choice-pill-"+choice.Target.Address()).
+								BaseStyle(choicePillStyle).
+								OnClick(func() {
+									w.run(func() error {
+										return w.service.DeleteChoice(choice.Target)
+									}, func() {
+										kit.ToastInfo(c, "已移除归属「"+choice.Target.Address()+"」")
+										if w.overrideTestResult.Peek() != nil {
+											runTest()
+										}
+									})
+								}).
+								Children(func() {
+									ui.Text(pillText).Style(style.SingleLine(true), style.NoWrap(true))
+								})
+						})
+					})
+				})
+			}, style.Padding(12, 14), style.Gap(8))
+		})
+	})
+}
+
+func renderOverrideTogglePill(sig *ui.Signal[bool], label, key string) {
+	ui.ButtonBase().
+		Role(ui.RoleCheckBox).
+		Label(label).
+		Key(key).
+		Checked(sig).
+		BaseStyle(filterPillBaseStyle).
+		OnClick(func() { sig.Set(!sig.Peek()) }).
+		Children(func() {
+			ui.Text(label).Style(style.SingleLine(true), style.NoWrap(true))
+		})
+}
+
+func formatOverrideStatsBadge(res routing.OverrideResult) string {
+	if res.TotalRules == 0 {
+		return "暂无规则"
+	}
+	parts := make([]string, 0, 3)
+	if res.DomainCount > 0 {
+		parts = append(parts, fmt.Sprintf("%d 域名", res.DomainCount))
+	}
+	if res.SuffixCount > 0 {
+		parts = append(parts, fmt.Sprintf("%d 后缀", res.SuffixCount))
+	}
+	if res.CIDRCount > 0 {
+		parts = append(parts, fmt.Sprintf("%d CIDR", res.CIDRCount))
+	}
+	if len(parts) == 0 {
+		return fmt.Sprintf("共 %d 条规则", res.TotalRules)
+	}
+	return strings.Join(parts, " · ")
+}
+
+func overrideFormatToastLabel(format string) string {
+	switch routing.OverrideFormat(format) {
+	case routing.OverrideJS:
+		return " JS 覆写脚本"
+	case routing.OverrideRuleSet:
+		return " Rule-Provider 规则集"
+	default:
+		return " YAML 覆写配置"
+	}
+}
+
+func overrideFormatSubtitle(format string) string {
+	switch routing.OverrideFormat(format) {
+	case routing.OverrideJS:
+		return "Clash Verge Rev 覆写脚本 · main(config)"
+	case routing.OverrideRuleSet:
+		return "Mihomo Rule-Provider payload"
+	default:
+		return "Mihomo / Clash Verge Rev 合并覆写"
+	}
+}
+
+func routeVerdictBadge(v app.RouteVerdict) (string, kit.StatusTone) {
+	switch v {
+	case app.RouteMatched:
+		return "已命中", kit.ToneSuccess
+	case app.RouteDisabled:
+		return "应用已停用", kit.ToneWarning
+	case app.RouteOffline:
+		return "接入点离线", kit.ToneNeutral
+	case app.RouteConflict:
+		return "路由冲突", kit.ToneWarning
+	case app.RouteUnmatched:
+		return "未匹配", kit.ToneNeutral
+	default:
+		return "输入无效", kit.ToneDanger
+	}
+}
+
+func formatRouteVerdictText(res *app.RouteTestResult) string {
+	if res.Verdict == app.RouteMatched {
+		parts := make([]string, 0, 3)
+		if res.ProfileName != "" {
+			parts = append(parts, res.ProfileName)
+		}
+		if res.AppName != "" {
+			parts = append(parts, res.AppName)
+		} else if res.AppID != "" {
+			parts = append(parts, res.AppID)
+		}
+		if res.RuleSummary != "" {
+			parts = append(parts, res.RuleSummary)
+		}
+		if len(parts) > 0 {
+			return strings.Join(parts, " · ")
+		}
+	}
+	return res.Message
+}

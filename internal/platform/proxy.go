@@ -1,4 +1,4 @@
-// Package platform adapts Mingin to operating system network configuration.
+// Package platform adapts nelan to operating system network configuration.
 // The proxy files configure the system proxy on Windows and macOS and
 // restore it after a normal disable or an abnormal exit. The route files
 // install the IPv4 routes of the TUN data plane on Windows and macOS and
@@ -35,7 +35,7 @@ type ServiceProxy struct {
 	Secure Endpoint `json:"secure"`
 
 	// PACEnabled and PACURL describe a PAC auto-configuration script. They
-	// are read for detection only; Mingin never writes them.
+	// are read for detection only; nelan never writes them.
 	PACEnabled bool   `json:"pacEnabled,omitempty"`
 	PACURL     string `json:"pacUrl,omitempty"`
 }
@@ -98,7 +98,7 @@ const writeAttempts = 3
 
 // Enable points the system proxy at the local HTTP entry point at address.
 // An existing active third-party proxy or PAC script cannot be carried
-// through Mingin, so Enable refuses with an explanation and leaves the
+// through nelan, so Enable refuses with an explanation and leaves the
 // settings untouched. The journal is written before any change, so a crash
 // between the journal write and the application can still be recovered.
 func (p *Proxy) Enable(ctx context.Context, address string) error {
@@ -121,16 +121,16 @@ func (p *Proxy) Enable(ctx context.Context, address string) error {
 	}
 	for _, svc := range old.Services {
 		if svc.PACEnabled {
-			return fmt.Errorf("网络服务 %q 启用了 PAC 自动配置，Mingin 无法接续，已保留原设置", svc.Name)
+			return fmt.Errorf("网络服务 %q 启用了 PAC 自动配置，nelan 无法接续，已保留原设置", svc.Name)
 		}
-		if heldByMingin(svc, prev, found) {
-			continue // The proxy at this scope is Mingin's own from a previous run.
+		if heldByNelan(svc, prev, found) {
+			continue // The proxy at this scope is nelan's own from a previous run.
 		}
 		if foreignEndpoint(svc.Web, host, port) {
-			return fmt.Errorf("网络服务 %q 已启用系统代理 %s，Mingin 无法接续，已保留原设置", svc.Name, describeEndpoint(svc.Web))
+			return fmt.Errorf("网络服务 %q 已启用系统代理 %s，nelan 无法接续，已保留原设置", svc.Name, describeEndpoint(svc.Web))
 		}
 		if foreignEndpoint(svc.Secure, host, port) {
-			return fmt.Errorf("网络服务 %q 已启用 HTTPS 系统代理 %s，Mingin 无法接续，已保留原设置", svc.Name, describeEndpoint(svc.Secure))
+			return fmt.Errorf("网络服务 %q 已启用 HTTPS 系统代理 %s，nelan 无法接续，已保留原设置", svc.Name, describeEndpoint(svc.Secure))
 		}
 	}
 	saved := old
@@ -166,8 +166,8 @@ func (p *Proxy) Enable(ctx context.Context, address string) error {
 	return nil
 }
 
-// Disable restores the system proxy settings Mingin replaced. A field the
-// user or another program changed while Mingin held it is left alone. Safe
+// Disable restores the system proxy settings nelan replaced. A field the
+// user or another program changed while nelan held it is left alone. Safe
 // to call when the proxy was never enabled.
 func (p *Proxy) Disable(ctx context.Context) error {
 	p.mu.Lock()
@@ -241,9 +241,9 @@ func restoreEndpoint(current, written, saved Endpoint) Endpoint {
 	return saved
 }
 
-// heldByMingin reports whether the scope's current endpoints equal the
-// values a previous Enable wrote, meaning Mingin still holds them.
-func heldByMingin(svc ServiceProxy, prev journal, found bool) bool {
+// heldByNelan reports whether the scope's current endpoints equal the
+// values a previous Enable wrote, meaning nelan still holds them.
+func heldByNelan(svc ServiceProxy, prev journal, found bool) bool {
 	if !found || prev.Written == nil {
 		return false
 	}
@@ -252,7 +252,7 @@ func heldByMingin(svc ServiceProxy, prev journal, found bool) bool {
 }
 
 // foreignEndpoint reports whether an endpoint is an active proxy that is
-// not the one Mingin is about to write. Mingin cannot carry it through.
+// not the one nelan is about to write. nelan cannot carry it through.
 func foreignEndpoint(ep Endpoint, host string, port int) bool {
 	return ep.Enabled && (ep.Server != host || ep.Port != port)
 }

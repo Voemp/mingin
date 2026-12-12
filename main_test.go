@@ -1,53 +1,1293 @@
 package main
 
 import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"image"
+	"image/color"
+	"image/png"
+	"net"
+	"net/netip"
 	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 
-	"mingin/internal/app"
-	"mingin/internal/network"
-	"mingin/internal/store"
-	"mingin/internal/ui"
+	"nelan/internal/app"
+	"nelan/internal/atrust"
+	"nelan/internal/network"
+	"nelan/internal/routing"
+	"nelan/internal/store"
+	"nelan/internal/tun"
+	"nelan/internal/ui"
 )
 
-func TestWorkspace(t *testing.T) {
+type memSecrets struct {
+	mu   sync.Mutex
+	data map[string][]byte
+}
+
+func newMemSecrets() *memSecrets {
+	return &memSecrets{data: make(map[string][]byte)}
+}
+
+func (m *memSecrets) Get(key string) ([]byte, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	v, ok := m.data[key]
+	if !ok {
+		return nil, errors.New("not found")
+	}
+	return slices.Clone(v), nil
+}
+
+func (m *memSecrets) Set(key string, value []byte) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.data[key] = slices.Clone(value)
+	return nil
+}
+
+func (m *memSecrets) Delete(key string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.data, key)
+	return nil
+}
+
+type fakeProxySys struct {
+	mu      sync.Mutex
+	address string
+}
+
+func (f *fakeProxySys) Enable(_ context.Context, addr string) error {
+	f.mu.Lock()
+	f.address = addr
+	f.mu.Unlock()
+	return nil
+}
+
+func (f *fakeProxySys) Disable(_ context.Context) error {
+	f.mu.Lock()
+	f.address = ""
+	f.mu.Unlock()
+	return nil
+}
+
+type fakeTunDev struct {
+	name string
+}
+
+func (f *fakeTunDev) InterfaceName() string { return f.name }
+func (f *fakeTunDev) Close() error          { return nil }
+
+type fakeSession struct {
+	resources []routing.Resource
+}
+
+func (f *fakeSession) Resources() []routing.Resource { return slices.Clone(f.resources) }
+func (f *fakeSession) DialContext(context.Context, string, string) (net.Conn, error) {
+	return nil, errors.New("not implemented in test")
+}
+func (f *fakeSession) Close() error { return nil }
+
+func switchChecked(tt *ui.Tester, name string) bool {
+	info, ok := tt.AccessByRole(ui.RoleSwitch, name)
+	return ok && info.Checked
+}
+
+func assertCleanUI(t *testing.T, tt *ui.Tester) {
+	t.Helper()
+	if got := tt.Untracked(); len(got) > 0 {
+		t.Errorf("发现未跟踪的信号读取: %v", got)
+	}
+	if got := tt.StaticEffects(); len(got) > 0 {
+		t.Errorf("发现无依赖的 effect: %v", got)
+	}
+	if got := tt.OwnedWrites(); len(got) > 0 {
+		t.Errorf("发现越界信号写入: %v", got)
+	}
+}
+
+func waitUntil(t *testing.T, tt *ui.Tester, desc string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if cond() {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("等待超时（%s），当前文本：%v", desc, tt.Texts())
+		}
+		tt.Advance(20 * time.Millisecond)
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func makeCaptchaPNG(t *testing.T, w, h int) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := range h {
+		for x := range w {
+			img.Set(x, y, color.RGBA{R: 230, G: 236, B: 245, A: 255})
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func reserveFreeLoopbackPort(t *testing.T) int {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+	return port
+}
+
+func TestHomeControlCardsModesAndProfileAddDetect(t *testing.T) {
+	secrets := newMemSecrets()
+	service, err := app.Open(filepath.Join(t.TempDir(), "config.json"), secrets, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+
+	service.SetDetector(func(_ context.Context, gw string) ([]atrust.AuthOption, error) {
+		return []atrust.AuthOption{
+			{AuthType: "auth/psw", AuthName: "密码登录", LoginDomain: "corp.example.com", Supported: true},
+			{AuthType: "auth/wxwork", AuthName: "企业微信", LoginDomain: "", Supported: false},
+		}, nil
+	})
+
+	proxyMode := app.NewProxyMode(&fakeProxySys{}, service.DialHTTPContext)
+	tunMode := app.NewTunMode(func() []netip.Prefix {
+		return []netip.Prefix{netip.MustParsePrefix("10.10.0.0/16")}
+	}, service.DialContext, func(context.Context, []netip.Prefix, tun.Dial) (app.TunDevice, error) {
+		return &fakeTunDev{name: "NelanTest"}, nil
+	})
+	app.LinkModes(proxyMode, tunMode)
+	defer proxyMode.Close(context.Background())
+	defer tunMode.Close(context.Background())
+
+	tt := ui.NewTester(workspace.View(service, network.DefaultSOCKSAddress, workspace.NetworkOptions{
+		Proxy: proxyMode,
+		TUN:   tunMode,
+	}), 1080, 700)
+	defer tt.Close()
+
+	// Fixed top Bento Hero Deck (no "全部连接" button in header)
+	if tt.HasText("全部连接") {
+		t.Fatalf("首页不应再展示「全部连接」按钮：%v", tt.Texts())
+	}
+	for _, want := range []string{"首页", "运行状态", "待机", "0 / 0 在线", "暂无接入点", "系统代理", "TUN 模式", "统一入口 (SOCKS5)", "socks5://127.0.0.1:1080"} {
+		if !tt.HasText(want) {
+			t.Fatalf("首页缺少文本 %q，当前文本：%v", want, tt.Texts())
+		}
+	}
+
+	// Copy SOCKS5 address + toast + 1.5s morph to 已复制 and back
+	if err := tt.Click("复制"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Advance(50 * time.Millisecond)
+	if got := tt.Clipboard(); got != "socks5://127.0.0.1:1080" {
+		t.Fatalf("复制的 SOCKS5 地址 = %q, want socks5://127.0.0.1:1080", got)
+	}
+	if !tt.HasText("已复制") || !tt.HasText("已复制统一入口地址") {
+		t.Fatalf("未显示复制 morph 或成功 toast，当前文本：%v", tt.Texts())
+	}
+	tt.Advance(1600 * time.Millisecond)
+	if !tt.HasText("复制") {
+		t.Fatalf("1.5s 后复制按钮未恢复为「复制」，当前文本：%v", tt.Texts())
+	}
+
+	// Toggle System Proxy switch ON
+	if err := tt.Click("系统代理"); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, tt, "system proxy enabled", func() bool {
+		return proxyMode.Active() && switchChecked(tt, "系统代理")
+	})
+
+	// Toggle TUN switch ON -> should automatically turn System Proxy OFF
+	if err := tt.Click("TUN 模式"); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, tt, "tun enabled and proxy disabled", func() bool {
+		return tunMode.Active() && !proxyMode.Active() && switchChecked(tt, "TUN 模式") && !switchChecked(tt, "系统代理")
+	})
+	if !tt.HasText("TUN 正在转发 IPv4 TCP 流量，变更应用后请重开 TUN 更新路由。") {
+		t.Fatalf("TUN 开启提示未显示：%v", tt.Texts())
+	}
+
+	// Add profile modal + gateway detection + auto-save password + AutoLogin
+	if err := tt.Click("添加接入点"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Advance(240 * time.Millisecond)
+	if !tt.HasText("保存接入点") {
+		t.Fatalf("添加接入点弹窗未打开：%v", tt.Texts())
+	}
+	if tt.HasText("删除接入点") {
+		t.Fatalf("新建接入点弹窗不应显示「删除接入点」按钮：%v", tt.Texts())
+	}
+
+	if err := tt.Click("名称"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Type("总部内网")
+	if err := tt.Click("网关地址"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Type("vpn.corp.example.com")
+
+	if err := tt.Click("检测"); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, tt, "gateway detection finished", func() bool {
+		return tt.HasText("账号密码 · corp.example.com")
+	})
+	if !tt.HasText("不支持：企业微信 (auth/wxwork)") {
+		t.Fatalf("未展示不支持的网关方式提示：%v", tt.Texts())
+	}
+
+	if err := tt.Click("账号"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Type("alice")
+	if err := tt.Click("密码"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Type("s3cr3t")
+	if err := tt.Click("应用启动时自动登录"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.Click("保存接入点"); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, tt, "profile saved", func() bool {
+		return tt.HasText("总部内网") && !tt.HasText("保存接入点")
+	})
+
+	profiles := service.State().Profiles
+	if len(profiles) != 1 {
+		t.Fatalf("接入点数量 = %d, want 1", len(profiles))
+	}
+	p := profiles[0]
+	if !p.AutoLogin || p.Domain != "corp.example.com" || p.Username != "alice" {
+		t.Fatalf("保存的接入点字段不符：%+v", p.Profile)
+	}
+	if !service.HasSavedPassword(p.ID) {
+		t.Fatal("保存接入点后 HasSavedPassword 应为 true")
+	}
+	if !tt.HasText("启动自启") {
+		t.Fatalf("首页卡片未展示启动自启徽章：%v", tt.Texts())
+	}
+
+	// Verify no card-level delete icon exists on Home
+	if _, found := tt.Find("删除接入点 总部内网"); found {
+		t.Fatal("首页接入点卡片不应再展示卡片级删除按钮")
+	}
+
+	// Delete profile via Edit -> 删除接入点 -> 确认删除
+	if err := tt.Click("编辑 总部内网"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Advance(240 * time.Millisecond)
+	if !tt.HasText("编辑接入点") || !tt.HasText("删除接入点") {
+		t.Fatalf("编辑接入点弹窗应展示「编辑接入点」与「删除接入点」：%v", tt.Texts())
+	}
+	if err := tt.Click("删除接入点"); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, tt, "delete confirm modal opened", func() bool {
+		return tt.HasText("删除接入点？") && tt.HasText("确认删除")
+	})
+	if err := tt.Click("确认删除"); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, tt, "profile deleted", func() bool {
+		return len(service.State().Profiles) == 0 && tt.HasText("还没有配置接入点")
+	})
+
+	assertCleanUI(t, tt)
+}
+
+func TestSidebarCollapseAndNavigation(t *testing.T) {
 	service, err := app.Open(filepath.Join(t.TempDir(), "config.json"), nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer service.Close()
-	if err := service.SaveProfile(store.Profile{ID: "test", Name: "办公网", Gateway: "vpn.example.com", Method: "auth/psw"}); err != nil {
-		t.Fatal(err)
-	}
-	tt := ui.NewTester(workspace.View(service, network.DefaultSOCKSAddress, workspace.NetworkOptions{}), 920, 640)
+
+	tt := ui.NewTester(workspace.View(service, network.DefaultSOCKSAddress, workspace.NetworkOptions{}), 1080, 700)
 	defer tt.Close()
-	if !tt.HasText("办公网") || !tt.HasText("https://vpn.example.com · 未连接") {
-		t.Fatalf("接入点未显示，当前文本 %q", tt.Texts())
+
+	if !tt.HasText("nelan") {
+		t.Fatalf("展开状态应显示 nelan 标题：%v", tt.Texts())
 	}
-	if err := tt.Click("复制地址"); err != nil {
+
+	// Collapse sidebar
+	if err := tt.Click("收起侧边栏"); err != nil {
 		t.Fatal(err)
 	}
-	if got := tt.Clipboard(); got != "socks5://127.0.0.1:1080" {
-		t.Fatalf("复制的 SOCKS5 地址为 %q", got)
+	tt.Advance(240 * time.Millisecond)
+	if tt.HasText("nelan") {
+		t.Fatalf("折叠状态应隐藏 nelan 文字只保留 Logo：%v", tt.Texts())
 	}
-	if err := tt.Click("添加"); err != nil {
+
+	// Navigate while collapsed via aria-label
+	if err := tt.Click("应用"); err != nil {
 		t.Fatal(err)
 	}
-	if !tt.HasText("接入点设置") {
-		t.Fatalf("接入点设置未打开，当前文本 %q", tt.Texts())
+	tt.Frame()
+	if !tt.HasText("暂无接入点") {
+		t.Fatalf("未能切换到应用页面：%v", tt.Texts())
 	}
+
+	if err := tt.Click("覆写"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !tt.HasText("YAML 覆写") {
+		t.Fatalf("未能切换到覆写页面：%v", tt.Texts())
+	}
+
+	if err := tt.Click("日志"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !tt.HasText("暂无运行日志") {
+		t.Fatalf("未能切换到日志页面：%v", tt.Texts())
+	}
+
+	if err := tt.Click("设置"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !tt.HasText("网络与代理") {
+		t.Fatalf("未能切换到设置页面：%v", tt.Texts())
+	}
+
+	// Expand sidebar back
+	if err := tt.Click("展开侧边栏"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Advance(240 * time.Millisecond)
+	if !tt.HasText("nelan") {
+		t.Fatalf("展开后应重新显示 nelan 文字：%v", tt.Texts())
+	}
+
+	if err := tt.Click("首页"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !tt.HasText("运行状态") {
+		t.Fatalf("未能切换回首页：%v", tt.Texts())
+	}
+
+	assertCleanUI(t, tt)
+}
+
+func TestAppsPageTabsAndSwitch(t *testing.T) {
+	service, err := app.Open(filepath.Join(t.TempDir(), "config.json"), nil, func(_ context.Context, _ atrust.Settings, _ func(context.Context, atrust.Challenge) (atrust.Answer, error)) (app.Session, error) {
+		return &fakeSession{
+			resources: []routing.Resource{
+				{
+					AppID:     "app-oa",
+					AppName:   "OA 审批系统",
+					Domain:    "oa.example.com",
+					FirstPort: 443,
+					LastPort:  443,
+					Protocol:  "tcp",
+				},
+				{
+					AppID:     "app-git",
+					AppName:   "内网 Git",
+					First:     netip.MustParseAddr("10.20.1.5"),
+					Last:      netip.MustParseAddr("10.20.1.5"),
+					FirstPort: 22,
+					LastPort:  22,
+					Protocol:  "tcp",
+				},
+			},
+		}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+
+	_ = service.SaveProfile(store.Profile{ID: "p-office", Name: "办公网", Gateway: "office.example.com", Method: "auth/psw", Username: "u1"})
+	_ = service.SaveProfile(store.Profile{ID: "p-lab", Name: "实验室", Gateway: "lab.example.com", Method: "auth/psw", Username: "u2"})
+	if err := service.Connect("p-office", "pw"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Wait until p-office is online before inspecting Apps page
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if st := service.State(); len(st.Profiles) > 0 && st.Profiles[0].Status == app.Online {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	tt := ui.NewTester(workspace.View(service, network.DefaultSOCKSAddress, workspace.NetworkOptions{}), 1080, 700)
+	defer tt.Close()
+
+	if err := tt.Click("应用"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+
+	// Both profile tabs and real AppNames should be visible
+	for _, want := range []string{"办公网", "实验室", "OA 审批系统", "app-oa", "内网 Git", "oa.example.com · 443 tcp"} {
+		if !tt.HasText(want) {
+			t.Fatalf("应用页面缺少 %q，当前文本：%v", want, tt.Texts())
+		}
+	}
+
+	// Toggle OA 审批系统 switch OFF
+	if !switchChecked(tt, "OA 审批系统") {
+		t.Fatal("OA 审批系统开关初始应为开启")
+	}
+	if err := tt.Click("OA 审批系统"); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, tt, "app-oa disabled", func() bool {
+		st := service.State()
+		return st.Profiles[0].Disabled["app-oa"] && !switchChecked(tt, "OA 审批系统")
+	})
+
+	// Switch tab to 实验室 (offline)
+	if err := tt.Click("实验室"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Advance(240 * time.Millisecond)
+	if !tt.HasText("接入点未连接") {
+		t.Fatalf("切换到离线接入点标签应展示未连接提示：%v", tt.Texts())
+	}
+
+	assertCleanUI(t, tt)
+}
+
+func TestLogsPageCopyClearAndAutoScroll(t *testing.T) {
+	service, err := app.Open(filepath.Join(t.TempDir(), "config.json"), nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+
+	for i := range 30 {
+		service.Logf(app.LogInfo, "测试运行日志条目 #%02d", i+1)
+	}
+	service.Log(app.LogWarn, "测试告警信息")
+
+	tt := ui.NewTester(workspace.View(service, network.DefaultSOCKSAddress, workspace.NetworkOptions{}), 1080, 700)
+	defer tt.Close()
+
+	if err := tt.Click("日志"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+
+	if !tt.HasText("31 条") || !tt.HasText("测试告警信息") {
+		t.Fatalf("日志页面未正确展示日志，当前文本：%v", tt.Texts())
+	}
+
+	if err := tt.Click("复制全部"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Advance(50 * time.Millisecond)
+	if got := tt.Clipboard(); got == "" || !tt.HasText("已复制全部日志") {
+		t.Fatalf("复制全部日志失败，clipboard=%q, texts=%v", got, tt.Texts())
+	}
+
+	// Toggle auto-scroll switch
+	if err := tt.Click("自动滚动"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Advance(200 * time.Millisecond)
+
+	// Clear logs
+	if err := tt.Click("清空"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Advance(50 * time.Millisecond)
+	if !tt.HasText("暂无运行日志") || !tt.HasText("日志已清空") {
+		t.Fatalf("清空日志后状态不正确：%v", tt.Texts())
+	}
+
+	assertCleanUI(t, tt)
+}
+
+func TestSettingsPageSOCKSManagerAndAbout(t *testing.T) {
+	service, err := app.Open(filepath.Join(t.TempDir(), "config.json"), nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+
+	initialPort := reserveFreeLoopbackPort(t)
+	nextPort := reserveFreeLoopbackPort(t)
+	_ = service.UpdateSettings(store.Settings{
+		ListenAddress:              "127.0.0.1",
+		SOCKSPort:                  initialPort,
+		SOCKSEnabled:               store.BoolPtr(true),
+		HealthCheckIntervalSeconds: 60,
+		RoutingMode:                store.RoutingModeSplit,
+		AutoReconnect:              store.BoolPtr(true),
+	})
+
+	socksMgr := app.NewSOCKSManager(service)
+	if err := socksMgr.Apply(service.Settings()); err != nil {
+		t.Fatal(err)
+	}
+	defer socksMgr.Close()
+
+	tt := ui.NewTester(workspace.View(service, socksMgr.Address(), workspace.NetworkOptions{
+		SOCKS: socksMgr,
+	}), 1080, 700)
+	defer tt.Close()
+
+	if err := tt.Click("设置"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+
+	// Edit SOCKS port
+	if err := tt.Click("统一入口端口"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Key(ui.Ctrl, ui.KeyA)
+	tt.Type(strconv.Itoa(nextPort))
+
+	// Select routing mode
+	if err := tt.Click("分流模式"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Advance(200 * time.Millisecond)
+	if err := tt.Click("按应用分流（含 SOCKS5 直连）"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Advance(200 * time.Millisecond)
+
+	// Quick-fill health check interval preset
+	if err := tt.Click("120秒"); err != nil {
+		t.Fatal(err)
+	}
+	// Toggle auto reconnect OFF
+	if err := tt.Click("连接断开时自动重连"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Advance(200 * time.Millisecond)
+	if !tt.HasText("未保存更改") || !tt.HasText("重置") {
+		t.Fatalf("修改设置后应显示「未保存更改」与「重置」按钮：%v", tt.Texts())
+	}
+
+	if err := tt.Click("保存设置"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Advance(60 * time.Millisecond)
+
+	if !tt.HasText("设置已保存") {
+		t.Fatalf("未显示设置保存 toast：%v", tt.Texts())
+	}
+	if tt.HasText("未保存更改") {
+		t.Fatalf("保存设置后不应再显示「未保存更改」：%v", tt.Texts())
+	}
+	saved := service.Settings()
+	if saved.SOCKSPort != nextPort || saved.RoutingMode != store.RoutingModeBypassDirect || saved.HealthCheckIntervalSeconds != 120 || saved.IsAutoReconnect() {
+		t.Fatalf("保存的设置不正确：%+v", saved)
+	}
+	wantAddr := "127.0.0.1:" + strconv.Itoa(nextPort)
+	if socksMgr.Address() != wantAddr {
+		t.Fatalf("SOCKSManager 地址 = %q, want %q", socksMgr.Address(), wantAddr)
+	}
+
+	// Let toast auto-dismiss and scroll down to About card, test Export Config JSON, then open repo URL
+	tt.Advance(4500 * time.Millisecond)
+	tt.Scroll(ui.Point{X: 600, Y: 400}, 0, 500)
+	tt.Frame()
+	if err := tt.Click("导出配置"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Advance(50 * time.Millisecond)
+	if exported := tt.Clipboard(); exported == "" || !tt.HasText("已复制配置 JSON（不含密码）") {
+		t.Fatalf("导出配置 JSON 失败：clipboard=%q, texts=%v", exported, tt.Texts())
+	}
+	if err := tt.Click("访问开源仓库"); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(tt.OpenedURLs(), "https://github.com/Voemp/nelan") {
+		t.Fatalf("未打开开源仓库链接：%v", tt.OpenedURLs())
+	}
+
+	// Switch to Home and confirm dynamic SOCKS5 address updated
+	if err := tt.Click("首页"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !tt.HasText("socks5://" + wantAddr) {
+		t.Fatalf("首页统一入口地址未随设置更新：%v", tt.Texts())
+	}
+
+	assertCleanUI(t, tt)
+}
+
+func TestUnifiedChallengeModalClickThenCode(t *testing.T) {
+	captchaPNG := makeCaptchaPNG(t, 240, 120)
+
+	var gotPoints [][2]int
+	var gotCode string
+
+	service, err := app.Open(filepath.Join(t.TempDir(), "config.json"), nil, func(ctx context.Context, _ atrust.Settings, ask func(context.Context, atrust.Challenge) (atrust.Answer, error)) (app.Session, error) {
+		a1, err := ask(ctx, atrust.Challenge{
+			Kind:    "click-captcha",
+			Message: "请依次点击图中目标文字",
+			Image:   captchaPNG,
+		})
+		if err != nil {
+			return nil, err
+		}
+		gotPoints = a1.Points
+
+		a2, err := ask(ctx, atrust.Challenge{
+			Kind:     "code",
+			CodeKind: "sms",
+			Message:  "请输入短信验证码",
+		})
+		if err != nil {
+			return nil, err
+		}
+		gotCode = a2.Text
+		return &fakeSession{}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+
+	if err := service.SaveProfileWithPassword(store.Profile{
+		ID:       "office",
+		Name:     "办公网",
+		Gateway:  "vpn.office.com",
+		Method:   "auth/psw",
+		Username: "bob",
+	}, "pw123"); err != nil {
+		t.Fatal(err)
+	}
+
+	tt := ui.NewTester(workspace.View(service, network.DefaultSOCKSAddress, workspace.NetworkOptions{}), 1080, 700)
+	defer tt.Close()
+
+	if err := tt.Click("登录 办公网"); err != nil {
+		t.Fatal(err)
+	}
+
+	waitUntil(t, tt, "click-captcha modal shown", func() bool {
+		return tt.HasText("图形点选验证") && tt.HasText("已选 0 处")
+	})
+
+	imgRect, ok := tt.Find("点选验证码图片")
+	if !ok {
+		t.Fatal("未找到点选验证码图片元素")
+	}
+	tt.ClickAt(ui.Point{X: imgRect.X + 40, Y: imgRect.Y + 35})
+	tt.ClickAt(ui.Point{X: imgRect.X + 120, Y: imgRect.Y + 70})
+	tt.Frame()
+	if !tt.HasText("已选 2 处") {
+		t.Fatalf("点击两次后应显示已选 2 处：%v", tt.Texts())
+	}
+
+	// Undo one point, then click another
+	if err := tt.Click("撤销"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !tt.HasText("已选 1 处") {
+		t.Fatalf("撤销后应显示已选 1 处：%v", tt.Texts())
+	}
+	tt.ClickAt(ui.Point{X: imgRect.X + 160, Y: imgRect.Y + 80})
+	tt.Frame()
+	if !tt.HasText("已选 2 处") {
+		t.Fatalf("再次点击后应显示已选 2 处：%v", tt.Texts())
+	}
+
+	// Render frame with numbered markers drawn over image
+	if img := tt.Image(); img == nil || img.Bounds().Dx() == 0 {
+		t.Fatal("点选验证码渲染图像为空")
+	}
+
+	// Submit click-captcha -> transitions in SAME modal to SMS code
+	if err := tt.Click("提交验证"); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, tt, "same modal transitioned to SMS code", func() bool {
+		return tt.HasText("短信验证码") && tt.HasText("请输入短信验证码")
+	})
+
+	if err := tt.Click("短信验证码"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Type("654321")
+	if err := tt.Click("提交验证"); err != nil {
+		t.Fatal(err)
+	}
+
+	waitUntil(t, tt, "profile online and modal closed", func() bool {
+		st := service.State()
+		return len(st.Profiles) > 0 && st.Profiles[0].Status == app.Online && !tt.HasText("短信验证码")
+	})
+
+	if len(gotPoints) != 2 || gotCode != "654321" {
+		t.Fatalf("验证回答不匹配：points=%v, code=%q", gotPoints, gotCode)
+	}
+	if !tt.HasText("接入点「办公网」已连接") {
+		t.Fatalf("未展示连接成功 toast：%v", tt.Texts())
+	}
+
+	assertCleanUI(t, tt)
+}
+
+func TestQuitConfirmationAndThemeSwitching(t *testing.T) {
+	service, err := app.Open(filepath.Join(t.TempDir(), "config.json"), nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+
+	ctrl := &workspace.Controller{}
+	quitConfirmed := false
+
+	tt := ui.NewTester(workspace.View(service, network.DefaultSOCKSAddress, workspace.NetworkOptions{
+		Controller: ctrl,
+		OnConfirmQuit: func() {
+			quitConfirmed = true
+		},
+	}), 1080, 700)
+	defer tt.Close()
+
+	// Switch Dark and Light mode
+	tt.SetDark(true)
+	tt.Frame()
+	if img := tt.Image(); img == nil || img.Bounds().Dx() == 0 {
+		t.Fatal("深色模式渲染失败")
+	}
+	tt.SetDark(false)
+	tt.Frame()
+	if img := tt.Image(); img == nil || img.Bounds().Dx() == 0 {
+		t.Fatal("浅色模式渲染失败")
+	}
+
+	// RequestQuit -> Cancel
+	ctrl.RequestQuit()
+	waitUntil(t, tt, "quit modal opened", func() bool {
+		return tt.HasText("确认退出 nelan？")
+	})
 	if err := tt.Click("取消"); err != nil {
 		t.Fatal(err)
 	}
-	if tt.HasText("接入点设置") {
-		t.Fatal("取消后仍显示接入点设置")
+	tt.Advance(240 * time.Millisecond)
+	if tt.HasText("确认退出 nelan？") || quitConfirmed {
+		t.Fatalf("取消退出后弹窗未关闭或误触发退出")
 	}
-	if untracked := tt.Untracked(); len(untracked) != 0 {
-		t.Errorf("发现未跟踪的信号读取 %v", untracked)
+
+	// RequestQuit -> Confirm
+	ctrl.RequestQuit()
+	waitUntil(t, tt, "quit modal reopened", func() bool {
+		return tt.HasText("确认退出 nelan？")
+	})
+	if err := tt.Click("确认退出"); err != nil {
+		t.Fatal(err)
 	}
-	if effects := tt.StaticEffects(); len(effects) != 0 {
-		t.Errorf("发现无依赖的 effect %v", effects)
+	tt.Advance(240 * time.Millisecond)
+	if !quitConfirmed {
+		t.Fatal("点击确认退出未触发 OnConfirmQuit")
 	}
+
+	assertCleanUI(t, tt)
+}
+
+func TestShortcutsAppsFilterLogsFilterAndWorstCase(t *testing.T) {
+	secrets := newMemSecrets()
+
+	// Build 120 apps for stress & virtualization verification.
+	resources := make([]routing.Resource, 0, 120)
+	for i := 1; i <= 120; i++ {
+		appID := fmt.Sprintf("app-%03d", i)
+		appName := fmt.Sprintf("企业核心业务应用服务平台-%03d", i)
+		domain := fmt.Sprintf("svc-%03d.internal.corp.example.com", i)
+		if i == 1 {
+			appName = "OA 门户核心系统"
+			domain = "oa-portal.corp.example.com"
+		}
+		resources = append(resources, routing.Resource{
+			AppID:     appID,
+			AppName:   appName,
+			Domain:    domain,
+			FirstPort: 443,
+			LastPort:  443,
+			Protocol:  "tcp",
+		})
+	}
+
+	service, err := app.Open(filepath.Join(t.TempDir(), "config.json"), secrets, func(_ context.Context, _ atrust.Settings, _ func(context.Context, atrust.Challenge) (atrust.Answer, error)) (app.Session, error) {
+		return &fakeSession{resources: resources}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+
+	longName := "超长接入点名称测试-华东零信任核心办公接入网关节点-生产环境集群-01"
+	longGW := "enterprise-zero-trust-gateway-east-01.corp.example.com:8443"
+	if err := service.SaveProfileWithPassword(store.Profile{
+		ID:        "p-long",
+		Name:      longName,
+		Gateway:   longGW,
+		Method:    "auth/psw",
+		Username:  "super.long.username@corp.example.com",
+		Remember:  true,
+		AutoLogin: true,
+	}, "pw1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.SaveProfileWithPassword(store.Profile{
+		ID:       "p-backup",
+		Name:     "备援节点",
+		Gateway:  "vpn-dr.corp.example.com",
+		Method:   "auth/psw",
+		Username: "alice",
+		Remember: true,
+	}, "pw2"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Populate 500 logs across INFO / WARN / ERROR.
+	for i := 1; i <= 496; i++ {
+		service.Logf(app.LogInfo, "健康检查流水日志 #%03d: 连接通道稳定", i)
+	}
+	service.Log(app.LogWarn, "告警事件: 备用链路延迟升高至 210ms")
+	service.Log(app.LogWarn, "告警事件: DNS 缓存命中超时")
+	service.Log(app.LogError, "严重错误: TUN 网卡初始化失败 (errno=5)")
+	service.Log(app.LogError, "严重错误: 网关心跳握手被重置")
+
+	// Render directly at minimum window size 840x560 (break-ui stress check).
+	tt := ui.NewTester(workspace.View(service, network.DefaultSOCKSAddress, workspace.NetworkOptions{}), 840, 560)
+	defer tt.Close()
+
+	// Verify long profile buttons remain unclipped inside 840x560 viewport.
+	loginRect, ok := tt.Find("登录 " + longName)
+	if !ok || loginRect.W <= 0 || loginRect.X+loginRect.W > 840 {
+		t.Fatalf("窄窗口下长名称卡片登录按钮被裁剪或越界: ok=%v rect=%+v", ok, loginRect)
+	}
+
+	// Connect both profiles individually (Home header no longer has "全部连接").
+	if tt.HasText("全部连接") {
+		t.Fatalf("首页不应展示「全部连接」按钮：%v", tt.Texts())
+	}
+	if err := tt.Click("登录 " + longName); err != nil {
+		t.Fatalf("点击登录长名称节点失败：%v", err)
+	}
+	waitUntil(t, tt, "first profile connected", func() bool {
+		return tt.HasText("1 / 2 在线")
+	})
+	tt.Advance(4200 * time.Millisecond) // Dismiss toast before clicking lower card at 840x560
+	tt.Scroll(ui.Point{X: 500, Y: 400}, 0, 120)
+	tt.Frame()
+	if err := tt.Click("登录 备援节点"); err != nil {
+		t.Fatalf("点击登录备援节点失败：%v", err)
+	}
+	waitUntil(t, tt, "all profiles connected", func() bool {
+		return tt.HasText("2 / 2 在线") && tt.HasText("在线运行")
+	})
+
+	// Ctrl+B toggles sidebar collapse & expand.
+	tt.Key(ui.Cmd, ui.KeyB)
+	tt.Advance(240 * time.Millisecond)
+	if tt.HasText("nelan") {
+		t.Fatalf("Ctrl+B 应折叠侧边栏并隐藏 nelan：%v", tt.Texts())
+	}
+	tt.Key(ui.Cmd, ui.KeyB)
+	tt.Advance(240 * time.Millisecond)
+	if !tt.HasText("nelan") {
+		t.Fatalf("再次按 Ctrl+B 应展开侧边栏：%v", tt.Texts())
+	}
+
+	// Ctrl+N opens Add Profile modal, Escape closes it.
+	tt.Key(ui.Cmd, ui.KeyN)
+	tt.Advance(240 * time.Millisecond)
+	if !tt.HasText("保存接入点") {
+		t.Fatalf("Ctrl+N 应打开添加接入点弹窗：%v", tt.Texts())
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Advance(240 * time.Millisecond)
+	if tt.HasText("保存接入点") {
+		t.Fatalf("Escape 应关闭添加接入点弹窗：%v", tt.Texts())
+	}
+
+	// Ctrl+2 -> Apps page (120 virtualized apps), Ctrl+F focuses search, filter pills & batch actions.
+	tt.Key(ui.Cmd, ui.Key2)
+	tt.Frame()
+	if !tt.HasText("已启用 120 / 120") {
+		t.Fatalf("应用页面应显示 已启用 120 / 120：%v", tt.Texts())
+	}
+
+	// Atomic disable all, then enable all.
+	if err := tt.Click("全部停用"); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, tt, "all 120 apps disabled", func() bool {
+		return tt.HasText("已启用 0 / 120")
+	})
+	if err := tt.Click("全部启用"); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, tt, "all 120 apps enabled", func() bool {
+		return tt.HasText("已启用 120 / 120")
+	})
+
+	// Disable app-001 so we can test 已停用 filter.
+	if err := service.SetEnabled("p-long", "app-001", false); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, tt, "app-001 disabled", func() bool {
+		return tt.HasText("已启用 119 / 120")
+	})
+
+	if err := tt.Click("已停用"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !tt.HasText("OA 门户核心系统") {
+		t.Fatalf("筛选「已停用」后应展示 OA 门户核心系统：%v", tt.Texts())
+	}
+	if err := tt.Click("全部"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+
+	// Ctrl+F focuses app search input -> filter by keyword.
+	tt.Key(ui.Cmd, ui.KeyF)
+	tt.Type("oa-portal")
+	tt.Frame()
+	if !tt.HasText("OA 门户核心系统") || tt.HasText("企业核心业务应用服务平台-002") {
+		t.Fatalf("应用关键字搜索结果不正确：%v", tt.Texts())
+	}
+
+	// Ctrl+3 -> Override page.
+	tt.Key(ui.Cmd, ui.Key3)
+	tt.Frame()
+	if !tt.HasText("YAML 覆写") || !tt.HasText("复制覆写") {
+		t.Fatalf("Ctrl+3 未切换到覆写页面：%v", tt.Texts())
+	}
+
+	// Ctrl+4 -> Logs page (500+ virtualized logs), level filter & Ctrl+F keyword search.
+	tt.Key(ui.Cmd, ui.Key4)
+	tt.Frame()
+	totalLogs := len(service.Logs().Entries())
+	if totalLogs < 500 || !tt.HasText(fmt.Sprintf("%d 条", totalLogs)) {
+		t.Fatalf("日志页面应显示 %d 条：%v", totalLogs, tt.Texts())
+	}
+	if err := tt.Click("ERROR"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !tt.HasText(fmt.Sprintf("2 / %d 条", totalLogs)) || !tt.HasText("TUN 网卡初始化失败") {
+		t.Fatalf("ERROR 级别筛选结果不正确：%v", tt.Texts())
+	}
+	tt.Key(ui.Cmd, ui.KeyF)
+	tt.Type("心跳握手")
+	tt.Frame()
+	if !tt.HasText(fmt.Sprintf("1 / %d 条", totalLogs)) || !tt.HasText("网关心跳握手被重置") {
+		t.Fatalf("日志 Ctrl+F 搜索结果不正确：%v", tt.Texts())
+	}
+
+	// Ctrl+5 -> Settings page, Ctrl+1 -> Home page & DisconnectAll.
+	tt.Key(ui.Cmd, ui.Key5)
+	tt.Frame()
+	if !tt.HasText("网络与代理") {
+		t.Fatalf("Ctrl+5 未切换到设置页面：%v", tt.Texts())
+	}
+	tt.Key(ui.Cmd, ui.Key1)
+	tt.Advance(4200 * time.Millisecond) // Let earlier stacked toasts auto-dismiss at 840x560
+	tt.Scroll(ui.Point{X: 500, Y: 400}, 0, -200)
+	tt.Frame()
+	if err := tt.Click("断开 " + longName); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, tt, "first profile disconnected", func() bool {
+		return tt.HasText("1 / 2 在线")
+	})
+	tt.Scroll(ui.Point{X: 500, Y: 400}, 0, 120)
+	tt.Frame()
+	if err := tt.Click("断开 备援节点"); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, tt, "all profiles disconnected", func() bool {
+		return tt.HasText("0 / 2 在线") && tt.HasText("待机")
+	})
+
+	assertCleanUI(t, tt)
+}
+
+func TestOverridePageAndRouteTester(t *testing.T) {
+	secrets := newMemSecrets()
+	service, err := app.Open(filepath.Join(t.TempDir(), "config.json"), secrets, func(_ context.Context, settings atrust.Settings, _ func(context.Context, atrust.Challenge) (atrust.Answer, error)) (app.Session, error) {
+		if strings.Contains(settings.Gateway, "office.example.com") {
+			return &fakeSession{
+				resources: []routing.Resource{
+					{
+						AppID:     "app-gitlab",
+						AppName:   "内部 GitLab",
+						Domain:    "gitlab.corp.example.com",
+						FirstPort: 443,
+						LastPort:  443,
+						Protocol:  "tcp",
+					},
+					{
+						AppID:     "app-cidr",
+						AppName:   "办公内网网段",
+						First:     netip.MustParseAddr("10.30.0.0"),
+						Last:      netip.MustParseAddr("10.30.0.255"),
+						FirstPort: 443,
+						LastPort:  443,
+						Protocol:  "tcp",
+					},
+					{
+						AppID:     "app-ssh",
+						AppName:   "跳板机 SSH",
+						First:     netip.MustParseAddr("10.20.0.10"),
+						Last:      netip.MustParseAddr("10.20.0.10"),
+						FirstPort: 22,
+						LastPort:  22,
+						Protocol:  "tcp",
+					},
+					{
+						AppID:     "app-shared",
+						AppName:   "统一认证平台",
+						Domain:    "shared.corp.example.com",
+						FirstPort: 443,
+						LastPort:  443,
+						Protocol:  "tcp",
+					},
+				},
+			}, nil
+		}
+		return &fakeSession{
+			resources: []routing.Resource{
+				{
+					AppID:     "app-shared-dev",
+					AppName:   "研发统一认证",
+					Domain:    "shared.corp.example.com",
+					FirstPort: 443,
+					LastPort:  443,
+					Protocol:  "tcp",
+				},
+			},
+		}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+
+	_ = service.SaveProfileWithPassword(store.Profile{
+		ID:       "p-office",
+		Name:     "办公网",
+		Gateway:  "office.example.com",
+		Method:   "auth/psw",
+		Username: "alice",
+		Remember: true,
+	}, "pw1")
+	_ = service.SaveProfileWithPassword(store.Profile{
+		ID:       "p-dev",
+		Name:     "研发网",
+		Gateway:  "dev.example.com",
+		Method:   "auth/psw",
+		Username: "bob",
+		Remember: true,
+	}, "pw2")
+
+	if err := service.Connect("p-office", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.Connect("p-dev", ""); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		st := service.State()
+		if len(st.Profiles) == 2 && st.Profiles[0].Status == app.Online && st.Profiles[1].Status == app.Online {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if err := service.SetEnabled("p-office", "app-ssh", false); err != nil {
+		t.Fatal(err)
+	}
+
+	tt := ui.NewTester(workspace.View(service, network.DefaultSOCKSAddress, workspace.NetworkOptions{}), 1080, 700)
+	defer tt.Close()
+
+	// Switch to Override page via Ctrl+3
+	tt.Key(ui.Cmd, ui.Key3)
+	tt.Frame()
+	if !tt.HasText("覆写") || !tt.HasText("YAML 覆写") || !tt.HasText("2 域名 · 1 CIDR") {
+		t.Fatalf("覆写页面初始渲染不正确：%v", tt.Texts())
+	}
+	if !tt.HasText("'IP-CIDR,10.30.0.0/24,nelan,no-resolve'") {
+		t.Fatalf("YAML 默认应包含 no-resolve CIDR 规则：%v", tt.Texts())
+	}
+
+	// Toggle no-resolve OFF -> rule loses ,no-resolve
+	if err := tt.Click("no-resolve"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !tt.HasText("'IP-CIDR,10.30.0.0/24,nelan'") || tt.HasText(",no-resolve") {
+		t.Fatalf("关闭 no-resolve 后规则未更新：%v", tt.Texts())
+	}
+	if err := tt.Click("no-resolve"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+
+	// Change proxy node name
+	if err := tt.Click("代理节点名称"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Key(ui.Ctrl, ui.KeyA)
+	tt.Type("CorpProxy")
+	tt.Frame()
+	if !tt.HasText("'DOMAIN,gitlab.corp.example.com,CorpProxy'") {
+		t.Fatalf("修改代理名称后 YAML 规则未更新：%v", tt.Texts())
+	}
+
+	// Switch to JS 脚本 tab
+	if err := tt.Click("JS 脚本"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Advance(240 * time.Millisecond)
+	if !tt.HasText("function main(config) {") || !tt.HasText(`"DOMAIN,gitlab.corp.example.com,CorpProxy",`) {
+		t.Fatalf("JS 覆写脚本内容不正确：%v", tt.Texts())
+	}
+
+	// Switch to 规则集 tab
+	if err := tt.Click("规则集"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Advance(240 * time.Millisecond)
+	if !tt.HasText("payload:") || !tt.HasText("'DOMAIN,gitlab.corp.example.com'") {
+		t.Fatalf("规则集内容不正确：%v", tt.Texts())
+	}
+
+	// Click 复制覆写 -> copies to clipboard, morphs to 已复制, fires toast, restores after 1.5s
+	if err := tt.Click("复制覆写"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Advance(50 * time.Millisecond)
+	clip := tt.Clipboard()
+	if !strings.Contains(clip, "payload:") || !strings.Contains(clip, "'DOMAIN,gitlab.corp.example.com'") {
+		t.Fatalf("复制的规则集内容不正确：%q", clip)
+	}
+	if !tt.HasText("已复制") || !tt.HasText("已复制 Rule-Provider 规则集") {
+		t.Fatalf("复制后未展示 morph 或成功 toast：%v", tt.Texts())
+	}
+	tt.Advance(1600 * time.Millisecond)
+	if !tt.HasText("复制覆写") {
+		t.Fatalf("1.5s 后复制按钮未恢复：%v", tt.Texts())
+	}
+	tt.Advance(3000 * time.Millisecond) // Let copy toast auto-dismiss before clicking bottom-right 测试路由
+
+	// Route Tester: Ctrl+F focuses input -> matched case
+	tt.Key(ui.Cmd, ui.KeyF)
+	tt.Type("gitlab.corp.example.com")
+	if err := tt.Click("测试路由"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !tt.HasText("已命中") || !tt.HasText("办公网 · 内部 GitLab · gitlab.corp.example.com · 443 tcp") {
+		t.Fatalf("路由测试 matched 结果不正确：%v", tt.Texts())
+	}
+
+	// Route Tester: disabled case + 立即启用 -> becomes matched
+	if err := tt.Click("路由测试目标"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Key(ui.Ctrl, ui.KeyA)
+	tt.Type("10.20.0.10:22")
+	if err := tt.Click("测试路由"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !tt.HasText("应用已停用") || !tt.HasText("立即启用") {
+		t.Fatalf("路由测试 disabled 结果不正确：%v", tt.Texts())
+	}
+	if err := tt.Click("立即启用"); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, tt, "disabled app re-enabled and route matched", func() bool {
+		return tt.HasText("已命中") && tt.HasText("跳板机 SSH")
+	})
+
+	// Route Tester: unmatched case (click input first so pointer leaves bottom-right toast, allowing auto-dismiss)
+	if err := tt.Click("路由测试目标"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Advance(4500 * time.Millisecond)
+	tt.Key(ui.Ctrl, ui.KeyA)
+	tt.Type("unknown.public.com")
+	if err := tt.Click("测试路由"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !tt.HasText("未匹配") {
+		t.Fatalf("路由测试 unmatched 结果不正确：%v", tt.Texts())
+	}
+
+	// Route Tester: conflict case -> pin choice -> delete choice
+	if err := tt.Click("路由测试目标"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Key(ui.Ctrl, ui.KeyA)
+	tt.Type("shared.corp.example.com")
+	if err := tt.Click("测试路由"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !tt.HasText("路由冲突") {
+		t.Fatalf("路由测试 conflict 结果不正确：%v", tt.Texts())
+	}
+	if err := tt.Click("固定归属到 研发网"); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, tt, "choice pinned and route matched", func() bool {
+		return tt.HasText("已命中") && tt.HasText("shared.corp.example.com:443 → 研发网 ×")
+	})
+
+	// Delete saved choice via pill
+	if err := tt.Click("移除路由归属 shared.corp.example.com:443"); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, tt, "choice deleted and conflict restored", func() bool {
+		return !tt.HasText("已固定归属：") && tt.HasText("路由冲突")
+	})
+
+	assertCleanUI(t, tt)
 }

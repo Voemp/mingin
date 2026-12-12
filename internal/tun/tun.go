@@ -1,4 +1,4 @@
-// Package tun connects an IPv4 TUN interface to Mingin's TCP routing.
+// Package tun connects an IPv4 TUN interface to nelan's TCP routing.
 package tun
 
 import (
@@ -16,7 +16,7 @@ import (
 	"github.com/sagernet/sing/common/logger"
 	"github.com/sagernet/sing/common/metadata"
 
-	"mingin/internal/network"
+	"nelan/internal/network"
 )
 
 // Dial opens the target connection for a TUN-originated connection. It has the
@@ -25,7 +25,7 @@ import (
 type Dial func(ctx context.Context, network, address string) (net.Conn, error)
 
 const (
-	interfaceName = "Mingin"
+	interfaceName = "nelan"
 	mtu           = 1400
 )
 

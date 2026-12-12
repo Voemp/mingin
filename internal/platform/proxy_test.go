@@ -130,7 +130,7 @@ func TestEnableRecordsJournalBeforeWriting(t *testing.T) {
 	if !sameSettings(backend.settings, want) {
 		t.Errorf("启用后系统设置应为 %+v，实际 %+v", want, backend.settings)
 	}
-	// The journal stays while Mingin holds the settings, for crash recovery.
+	// The journal stays while nelan holds the settings, for crash recovery.
 	if _, err := os.Stat(journalPath); err != nil {
 		t.Errorf("启用后日志应保留：%v", err)
 	}
@@ -182,7 +182,7 @@ func TestDisableRestoresOnlyHeldFields(t *testing.T) {
 	if err := p.Enable(ctx, "127.0.0.1:1080"); err != nil {
 		t.Fatalf("Enable: %v", err)
 	}
-	// The user replaces Mingin's proxy on Wi-Fi mid-run.
+	// The user replaces nelan's proxy on Wi-Fi mid-run.
 	backend.settings.Services[0].Web = Endpoint{Enabled: true, Server: "10.7.7.7", Port: 3128}
 	backend.settings.Services[0].Secure = Endpoint{Enabled: true, Server: "10.7.7.7", Port: 3128}
 	if err := p.Disable(ctx); err != nil {

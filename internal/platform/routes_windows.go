@@ -127,7 +127,7 @@ func windowsRouteError(code uintptr) error {
 	}
 	err := windows.Errno(code)
 	if errors.Is(err, windows.ERROR_ACCESS_DENIED) {
-		return fmt.Errorf("请以管理员权限运行 Mingin：%w", err)
+		return fmt.Errorf("请以管理员权限运行 nelan：%w", err)
 	}
 	return err
 }

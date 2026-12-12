@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"mingin/internal/app"
-	"mingin/internal/tun"
+	"nelan/internal/app"
+	"nelan/internal/tun"
 )
 
 type fakeSystemProxy struct {

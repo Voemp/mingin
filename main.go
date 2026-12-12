@@ -2,46 +2,58 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"log"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
-	"mingin/internal/app"
-	"mingin/internal/network"
-	"mingin/internal/platform"
-	"mingin/internal/tun"
-	"mingin/internal/ui"
+	"nelan/internal/app"
+	"nelan/internal/assets"
+	"nelan/internal/platform"
+	"nelan/internal/tun"
+	"nelan/internal/ui"
 )
 
 func main() {
-	logger := log.New(os.Stderr, "mingin: ", log.LstdFlags)
+	logger := log.New(os.Stderr, "nelan: ", log.LstdFlags)
 	// zju-connect writes raw gateway errors to the standard logger.
 	log.SetOutput(io.Discard)
 	if !mygo.App.RequestSingleInstanceLock() {
 		return
 	}
-	configDir, err := os.UserConfigDir()
-	if err != nil {
-		logger.Fatal(err)
+
+	appDir := strings.TrimSpace(os.Getenv("NELAN_CONFIG_DIR"))
+	if appDir == "" {
+		configDir, err := os.UserConfigDir()
+		if err != nil {
+			logger.Fatal(err)
+		}
+		appDir = filepath.Join(configDir, "nelan")
 	}
-	appDir := filepath.Join(configDir, "mingin")
+
+	mygo.Theme.SetSource(mygo.ThemeSystem)
+
 	var settings *platform.Proxy
 	var routes *platform.Routes
 	var options workspace.NetworkOptions
 	var startupErrors []string
+
 	if platform.ProxySupported() {
+		var err error
 		settings, err = platform.OpenProxy(filepath.Join(appDir, "system-proxy.json"))
 		if err != nil {
 			startupErrors = append(startupErrors, "系统代理恢复失败："+err.Error())
 		}
 	}
 	if tun.Supported() && platform.RoutesSupported() {
+		var err error
 		routes, err = platform.OpenRoutes(filepath.Join(appDir, "tun-routes.json"))
 		if err != nil {
 			startupErrors = append(startupErrors, "TUN 路由恢复失败："+err.Error())
@@ -51,22 +63,23 @@ func main() {
 	for _, problem := range startupErrors {
 		logger.Print(problem)
 	}
+
 	service, err := app.Open(filepath.Join(appDir, "config.json"), mygo.Secrets, nil)
 	if err != nil {
 		logger.Fatal(err)
 	}
 	defer service.Close()
-	socks, err := network.ListenSOCKS(network.DefaultSOCKSAddress, service.DialContext)
-	if err != nil {
+
+	socksMgr := app.NewSOCKSManager(service)
+	if err := socksMgr.Apply(service.Settings()); err != nil {
 		logger.Printf("SOCKS5 启动失败：%v", err)
 	}
-	address := ""
-	if socks != nil {
-		defer socks.Close()
-		address = socks.Addr().String()
-	}
+	defer socksMgr.Close()
+	options.SOCKS = socksMgr
+
 	if settings != nil {
 		options.Proxy = app.NewProxyMode(settings, service.DialHTTPContext)
+		options.Proxy.WithLogger(service.Logs())
 		defer func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
@@ -78,6 +91,7 @@ func main() {
 	if routes != nil {
 		options.TUN = app.NewTunMode(service.IPv4Routes, service.DialContext, nil)
 		options.TUN.WithRoutes(routes)
+		options.TUN.WithLogger(service.Logs())
 		if options.Proxy != nil {
 			app.LinkModes(options.Proxy, options.TUN)
 		}
@@ -89,13 +103,218 @@ func main() {
 			}
 		}()
 	}
-	mygo.App.WhenReady(func() {
-		mygo.NewWindow(mygo.WindowOptions{
-			Title: "Mingin", Width: 920, Height: 640, MinWidth: 660, MinHeight: 440,
-			StateKey: "main", Content: ui.View(workspace.View(service, address, options)),
-		})
+
+	ctrl := &workspace.Controller{}
+	options.Controller = ctrl
+	quitting := false
+	options.OnConfirmQuit = func() {
+		quitting = true
+		mygo.App.Quit()
+	}
+
+	var win *mygo.Window
+	var tray *mygo.Tray
+	trayCtx, cancelTray := context.WithCancel(context.Background())
+	defer cancelTray()
+	var proxyToggleBusy atomic.Bool
+
+	showMainWindow := func() {
+		if win == nil {
+			return
+		}
+		win.Show()
+		win.Restore()
+		win.Focus()
+	}
+
+	// Keep process alive when the main window is hidden to the system tray.
+	mygo.App.OnWindowAllClosed(func() {})
+	mygo.App.OnBeforeQuit(func(e *mygo.QuitEvent) {
+		if !quitting && !e.SessionEnding {
+			e.PreventDefault()
+			showMainWindow()
+			ctrl.RequestQuit()
+		}
 	})
+	mygo.App.OnQuitCanceled(func() {
+		quitting = false
+	})
+	mygo.App.OnQuit(func() {
+		cancelTray()
+		if tray != nil {
+			tray.Destroy()
+			tray = nil
+		}
+	})
+	mygo.App.OnSecondInstance(func(_ []string, _ string) {
+		showMainWindow()
+	})
+	mygo.App.OnActivate(func(hasVisibleWindows bool) {
+		if !hasVisibleWindows {
+			showMainWindow()
+		}
+	})
+
+	mygo.App.WhenReady(func() {
+		win = mygo.NewWindow(mygo.WindowOptions{
+			Title:     "nelan",
+			Width:     1080,
+			Height:    700,
+			MinWidth:  840,
+			MinHeight: 560,
+			StateKey:  "main",
+			Content:   ui.View(workspace.View(service, socksMgr.Address(), options)),
+		})
+		if err := win.SetIcon(assets.WindowIconPNG); err != nil {
+			logger.Printf("设置窗口图标失败：%v", err)
+		}
+		win.OnClose(func(e *mygo.CloseEvent) {
+			if !quitting {
+				e.PreventDefault()
+				win.Hide()
+			}
+		})
+
+		t, err := mygo.NewTray(mygo.TrayOptions{
+			ID:      "nelan-tray",
+			Icon:    assets.TrayIconPNG,
+			ToolTip: trayToolTipText(service.State()),
+		})
+		if err != nil {
+			logger.Printf("创建系统托盘失败：%v", err)
+		} else {
+			tray = t
+			tray.OnClick(showMainWindow)
+			tray.OnRightClick(func() {
+				items := []*mygo.MenuItem{
+					{
+						Label:    trayMenuStatusText(service.State()),
+						Disabled: true,
+					},
+					{
+						Label: "显示窗口",
+						Click: func(*mygo.MenuItem, *mygo.Window) { showMainWindow() },
+					},
+				}
+				if options.Proxy != nil {
+					items = append(items,
+						mygo.Separator(),
+						&mygo.MenuItem{
+							Label:   "系统代理",
+							Type:    mygo.MenuItemCheckbox,
+							Checked: options.Proxy.Active(),
+							Click: func(*mygo.MenuItem, *mygo.Window) {
+								if !proxyToggleBusy.CompareAndSwap(false, true) {
+									return
+								}
+								targetEnabled := !options.Proxy.Active()
+								go func() {
+									defer proxyToggleBusy.Store(false)
+									defer ctrl.SyncNetworkState()
+									ctx, cancel := context.WithTimeout(trayCtx, 20*time.Second)
+									defer cancel()
+									wasTUNActive := targetEnabled && options.TUN != nil && options.TUN.Active()
+									if wasTUNActive {
+										if err := options.TUN.Set(ctx, false); err != nil {
+											service.Logf(app.LogError, "关闭 TUN 失败，未启用系统代理：%v", err)
+											return
+										}
+									}
+									err := options.Proxy.Set(ctx, targetEnabled)
+									if err != nil && wasTUNActive && !options.Proxy.Active() {
+										restore, stop := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
+										defer stop()
+										_ = options.TUN.Set(restore, true)
+									}
+								}()
+							},
+						},
+					)
+				}
+				items = append(items,
+					mygo.Separator(),
+					&mygo.MenuItem{
+						Label: "退出",
+						Click: func(*mygo.MenuItem, *mygo.Window) {
+							showMainWindow()
+							ctrl.RequestQuit()
+						},
+					},
+				)
+				menu := mygo.NewMenu(items)
+				tray.SetMenu(menu)
+				tray.PopUpMenu()
+				tray.SetMenu(nil)
+			})
+
+			go func() {
+				ch := service.Changes()
+				lastTip := trayToolTipText(service.State())
+				for {
+					select {
+					case <-ch:
+						tip := trayToolTipText(service.State())
+						if tip != lastTip {
+							lastTip = tip
+							t.SetToolTip(tip)
+						}
+					case <-trayCtx.Done():
+						return
+					}
+				}
+			}()
+		}
+
+		service.SetNotifier(func(ev app.NotifyEvent) {
+			if !mygo.NotificationsSupported() {
+				return
+			}
+			n := mygo.NewNotification(mygo.NotificationOptions{
+				Title: ev.Title,
+				Body:  ev.Body,
+				Image: assets.WindowIconPNG,
+			})
+			n.OnClick(func() {
+				showMainWindow()
+				if ev.NeedsAuth {
+					ctrl.FocusProfileChallenge(ev.ProfileID)
+				}
+			})
+			if err := n.Show(); err != nil {
+				logger.Printf("发送系统通知失败：%v", err)
+			}
+		})
+
+		service.StartAutoLogin()
+	})
+
 	if err := mygo.App.Run(); err != nil {
 		logger.Print(err)
 	}
+}
+
+func countOnlineProfiles(st app.State) int {
+	n := 0
+	for _, p := range st.Profiles {
+		if p.Status == app.Online {
+			n++
+		}
+	}
+	return n
+}
+
+func trayToolTipText(st app.State) string {
+	online := countOnlineProfiles(st)
+	if len(st.Profiles) == 0 || online == 0 {
+		return "nelan · 待机"
+	}
+	return fmt.Sprintf("nelan · %d/%d 在线", online, len(st.Profiles))
+}
+
+func trayMenuStatusText(st app.State) string {
+	online := countOnlineProfiles(st)
+	if len(st.Profiles) == 0 || online == 0 {
+		return "nelan · 待机"
+	}
+	return fmt.Sprintf("nelan · %d/%d 接入点在线", online, len(st.Profiles))
 }

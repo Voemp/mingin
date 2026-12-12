@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -11,10 +12,12 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
-	"mingin/internal/atrust"
-	"mingin/internal/routing"
-	"mingin/internal/store"
+	"nelan/internal/atrust"
+	"nelan/internal/routing"
+	"nelan/internal/store"
 )
 
 type Secrets interface {
@@ -55,7 +58,19 @@ type Prompt struct {
 type State struct {
 	Profiles []ProfileState
 	Conflict *routing.Conflict
+	Stats    TrafficStats
+	Choices  []store.Choice
 }
+
+type NotifyEvent struct {
+	ProfileID   string
+	ProfileName string
+	Title       string
+	Body        string
+	NeedsAuth   bool
+}
+
+type GatewayDetector func(context.Context, string) ([]atrust.AuthOption, error)
 
 type connection struct {
 	cancel     context.CancelFunc
@@ -70,19 +85,27 @@ type connection struct {
 }
 
 type Service struct {
-	mu          sync.Mutex
-	path        string
-	config      store.Config
-	secrets     Secrets
-	connect     Connector
-	changed     chan struct{}
-	connections map[string]*connection
-	routes      *routing.Snapshot
-	conflict    *routing.Conflict
-	flows       map[*flow]struct{}
-	nextPrompt  uint64
-	workers     sync.WaitGroup
-	closed      bool
+	mu           sync.Mutex
+	path         string
+	config       store.Config
+	secrets      Secrets
+	connect      Connector
+	detect       GatewayDetector
+	notifier     func(NotifyEvent)
+	logs         *LogStore
+	changed      chan struct{}
+	settingsWake chan struct{}
+	connections  map[string]*connection
+	routes       *routing.Snapshot
+	conflict     *routing.Conflict
+	flows        map[*flow]struct{}
+	activeFlows  atomic.Int64
+	totalConns   atomic.Int64
+	rxBytes      atomic.Int64
+	txBytes      atomic.Int64
+	nextPrompt   uint64
+	workers      sync.WaitGroup
+	closed       bool
 }
 
 func Open(path string, secrets Secrets, connect Connector) (*Service, error) {
@@ -95,9 +118,161 @@ func Open(path string, secrets Secrets, connect Connector) (*Service, error) {
 			return atrust.Connect(ctx, settings, ask)
 		}
 	}
-	s := &Service{path: path, config: config, secrets: secrets, connect: connect, changed: make(chan struct{}, 1), connections: make(map[string]*connection), flows: make(map[*flow]struct{})}
+	s := &Service{
+		path:         path,
+		config:       config,
+		secrets:      secrets,
+		connect:      connect,
+		detect:       atrust.DetectGateway,
+		logs:         NewLogStore(defaultLogCapacity),
+		changed:      make(chan struct{}, 1),
+		settingsWake: make(chan struct{}),
+		connections:  make(map[string]*connection),
+		flows:        make(map[*flow]struct{}),
+	}
 	s.rebuildLocked()
 	return s, nil
+}
+
+func (s *Service) Logs() *LogStore { return s.logs }
+
+func (s *Service) Log(level LogLevel, message string) {
+	s.logs.Add(level, message)
+}
+
+func (s *Service) Logf(level LogLevel, format string, args ...any) {
+	s.logs.Addf(level, format, args...)
+}
+
+func (s *Service) SetDetector(fn GatewayDetector) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if fn == nil {
+		s.detect = atrust.DetectGateway
+		return
+	}
+	s.detect = fn
+}
+
+func (s *Service) SetNotifier(fn func(NotifyEvent)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.notifier = fn
+}
+
+func (s *Service) notify(event NotifyEvent) {
+	s.mu.Lock()
+	fn := s.notifier
+	closed := s.closed
+	s.mu.Unlock()
+	if fn == nil || closed {
+		return
+	}
+	s.workers.Go(func() {
+		fn(event)
+	})
+}
+
+func (s *Service) DetectGateway(ctx context.Context, gateway string) ([]atrust.AuthOption, error) {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil, net.ErrClosed
+	}
+	detect := s.detect
+	s.mu.Unlock()
+	if detect == nil {
+		detect = atrust.DetectGateway
+	}
+	s.logs.Addf(LogInfo, "正在探测网关认证方式：%s", strings.TrimSpace(gateway))
+	options, err := detect(ctx, gateway)
+	if err != nil {
+		s.logs.Addf(LogWarn, "网关认证方式探测失败（%s）：%v", strings.TrimSpace(gateway), err)
+		return nil, err
+	}
+	s.logs.Addf(LogInfo, "网关认证方式探测完成（%s），共发现 %d 项", strings.TrimSpace(gateway), len(options))
+	return options, nil
+}
+
+func (s *Service) Settings() store.Settings {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return store.NormalizeSettings(s.config.Settings)
+}
+
+func (s *Service) UpdateSettings(next store.Settings) error {
+	validated, err := validateAndNormalizeSettings(next)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return net.ErrClosed
+	}
+	cfg := s.config
+	cfg.Settings = validated
+	if err := s.commitLocked(cfg); err != nil {
+		return err
+	}
+	close(s.settingsWake)
+	s.settingsWake = make(chan struct{})
+	s.logs.Addf(LogInfo, "已更新设置：SOCKS5=%t (%s:%d)，分流模式=%s，健康检查=%ds，自动重连=%t",
+		validated.IsSOCKSEnabled(), validated.ListenAddress, validated.SOCKSPort,
+		validated.RoutingMode, validated.HealthCheckIntervalSeconds, validated.IsAutoReconnect())
+	return nil
+}
+
+func validateAndNormalizeSettings(next store.Settings) (store.Settings, error) {
+	listenAddr := strings.TrimSpace(next.ListenAddress)
+	if listenAddr == "" {
+		listenAddr = store.DefaultListenAddress
+	}
+	if strings.EqualFold(listenAddr, "localhost") {
+		listenAddr = "localhost"
+	} else {
+		ip := net.ParseIP(listenAddr)
+		if ip == nil || !ip.IsLoopback() {
+			return store.Settings{}, errors.New("SOCKS5 监听地址必须是回环地址（如 127.0.0.1、::1 或 localhost）")
+		}
+	}
+	if next.SOCKSPort < 1 || next.SOCKSPort > 65535 {
+		return store.Settings{}, errors.New("SOCKS5 端口必须在 1 到 65535 之间")
+	}
+	if next.HealthCheckIntervalSeconds < store.MinHealthCheckIntervalSeconds || next.HealthCheckIntervalSeconds > store.MaxHealthCheckIntervalSeconds {
+		return store.Settings{}, fmt.Errorf("健康检查间隔必须在 %d 到 %d 秒之间", store.MinHealthCheckIntervalSeconds, store.MaxHealthCheckIntervalSeconds)
+	}
+	routingMode := strings.TrimSpace(next.RoutingMode)
+	if routingMode == "" {
+		routingMode = store.RoutingModeSplit
+	}
+	switch routingMode {
+	case store.RoutingModeSplit, store.RoutingModeBypassDirect, store.RoutingModeOnlyApps:
+	default:
+		return store.Settings{}, errors.New("不支持的分流模式")
+	}
+	return store.Settings{
+		ListenAddress:              listenAddr,
+		SOCKSPort:                  next.SOCKSPort,
+		SOCKSEnabled:               store.BoolPtr(next.IsSOCKSEnabled()),
+		HealthCheckIntervalSeconds: next.HealthCheckIntervalSeconds,
+		RoutingMode:                routingMode,
+		AutoReconnect:              store.BoolPtr(next.IsAutoReconnect()),
+	}, nil
+}
+
+func (s *Service) settingsWakeChan() <-chan struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.settingsWake
+}
+
+func (s *Service) healthCheckInterval() time.Duration {
+	seconds := s.Settings().HealthCheckIntervalSeconds
+	if seconds < store.MinHealthCheckIntervalSeconds || seconds > store.MaxHealthCheckIntervalSeconds {
+		seconds = store.DefaultHealthCheckIntervalSeconds
+	}
+	return time.Duration(seconds) * time.Second
 }
 
 func (s *Service) Changes() <-chan struct{} { return s.changed }
@@ -132,6 +307,8 @@ func (s *Service) State() State {
 		copy.Candidates = slices.Clone(copy.Candidates)
 		state.Conflict = &copy
 	}
+	state.Stats = s.Stats()
+	state.Choices = slices.Clone(s.config.Choices)
 	return state
 }
 
@@ -152,6 +329,10 @@ func (s *Service) profileIndex(id string) int {
 }
 
 func (s *Service) SaveProfile(profile store.Profile) error {
+	return s.SaveProfileWithPassword(profile, "")
+}
+
+func (s *Service) SaveProfileWithPassword(profile store.Profile, password string) error {
 	profile.Name = strings.TrimSpace(profile.Name)
 	profile.Gateway = strings.TrimSpace(profile.Gateway)
 	if profile.Method == "" {
@@ -168,6 +349,9 @@ func (s *Service) SaveProfile(profile store.Profile) error {
 		return errors.New("请输入 HTTPS 网关地址，地址只包含主机和可选端口")
 	}
 	profile.Gateway = "https://" + gateway.Host
+	if profile.Method == "auth/psw" && password != "" {
+		profile.Remember = true
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
@@ -176,7 +360,8 @@ func (s *Service) SaveProfile(profile store.Profile) error {
 	next := s.config
 	next.Profiles = slices.Clone(next.Profiles)
 	index := s.profileIndex(profile.ID)
-	if index < 0 {
+	isNew := index < 0
+	if isNew {
 		profile.Disabled = nil
 		next.Profiles = append(next.Profiles, profile)
 	} else {
@@ -193,7 +378,73 @@ func (s *Service) SaveProfile(profile store.Profile) error {
 		}
 		next.Profiles[index] = profile
 	}
-	return s.commitLocked(next)
+	if err := s.commitLocked(next); err != nil {
+		return err
+	}
+	if profile.Method == "auth/psw" && password != "" {
+		if s.secrets != nil {
+			_ = s.secrets.Delete(profile.ID + ".session")
+			if err := s.secrets.Set(profile.ID+".password", []byte(password)); err != nil {
+				s.logs.Addf(LogWarn, "接入点「%s」系统凭据库不可用，密码仅保留在本次运行中", profile.Name)
+			}
+		}
+		current := s.connections[profile.ID]
+		if current == nil {
+			current = &connection{status: Offline}
+			s.connections[profile.ID] = current
+		}
+		current.passphrase = password
+		current.resume = nil
+	}
+	if isNew {
+		s.logs.Addf(LogInfo, "已添加接入点「%s」（%s）", profile.Name, profile.Gateway)
+	} else {
+		s.logs.Addf(LogInfo, "已更新接入点「%s」（%s）", profile.Name, profile.Gateway)
+	}
+	return nil
+}
+
+func (s *Service) HasSavedPassword(id string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	index := s.profileIndex(id)
+	if index < 0 {
+		return false
+	}
+	if current := s.connections[id]; current != nil && current.passphrase != "" {
+		return true
+	}
+	profile := s.config.Profiles[index]
+	if profile.Remember && s.secrets != nil {
+		value, err := s.secrets.Get(id + ".password")
+		return err == nil && len(value) > 0
+	}
+	return false
+}
+
+func (s *Service) StartAutoLogin() {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	var targets []store.Profile
+	for _, profile := range s.config.Profiles {
+		if !profile.AutoLogin {
+			continue
+		}
+		if current := s.connections[profile.ID]; current != nil && current.status != Offline {
+			continue
+		}
+		targets = append(targets, profile)
+	}
+	s.mu.Unlock()
+	for _, profile := range targets {
+		s.logs.Addf(LogInfo, "自动登录接入点「%s」", profile.Name)
+		if err := s.Connect(profile.ID, ""); err != nil {
+			s.logs.Addf(LogWarn, "接入点「%s」自动登录失败：%v", profile.Name, err)
+		}
+	}
 }
 
 func (s *Service) DeleteProfile(id string) error {
@@ -206,6 +457,7 @@ func (s *Service) DeleteProfile(id string) error {
 	if index < 0 {
 		return nil
 	}
+	name := s.config.Profiles[index].Name
 	if current := s.connections[id]; current != nil && current.status != Offline {
 		return errors.New("断开接入点后再删除")
 	}
@@ -219,6 +471,7 @@ func (s *Service) DeleteProfile(id string) error {
 		return err
 	}
 	delete(s.connections, id)
+	s.logs.Addf(LogInfo, "已删除接入点「%s」", name)
 	return nil
 }
 
@@ -241,7 +494,59 @@ func (s *Service) SetEnabled(id, appID string, enabled bool) error {
 		disabled[appID] = true
 	}
 	next.Profiles[index].Disabled = disabled
-	return s.commitLocked(next)
+	if err := s.commitLocked(next); err != nil {
+		return err
+	}
+	stateText := "停用"
+	if enabled {
+		stateText = "启用"
+	}
+	s.logs.Addf(LogInfo, "接入点「%s」已%s应用 %s", next.Profiles[index].Name, stateText, appID)
+	return nil
+}
+
+func (s *Service) SetAllEnabled(profileID string, enabled bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	index := s.profileIndex(profileID)
+	if index < 0 {
+		return errors.New("接入点已删除")
+	}
+	next := s.config
+	next.Profiles = slices.Clone(next.Profiles)
+	disabled := maps.Clone(next.Profiles[index].Disabled)
+	var resources []routing.Resource
+	if current := s.connections[profileID]; current != nil {
+		resources = current.resources
+	}
+	seen := make(map[string]struct{}, len(resources))
+	for _, res := range resources {
+		if _, ok := seen[res.AppID]; ok {
+			continue
+		}
+		seen[res.AppID] = struct{}{}
+		if enabled {
+			delete(disabled, res.AppID)
+		} else {
+			if disabled == nil {
+				disabled = make(map[string]bool, len(resources))
+			}
+			disabled[res.AppID] = true
+		}
+	}
+	if enabled && len(disabled) == 0 {
+		disabled = nil
+	}
+	next.Profiles[index].Disabled = disabled
+	if err := s.commitLocked(next); err != nil {
+		return err
+	}
+	if enabled {
+		s.logs.Addf(LogInfo, "接入点「%s」已全部启用 %d 个应用", next.Profiles[index].Name, len(seen))
+	} else {
+		s.logs.Addf(LogInfo, "接入点「%s」已全部停用 %d 个应用", next.Profiles[index].Name, len(seen))
+	}
+	return nil
 }
 
 func (s *Service) Choose(target routing.Target, id string) error {
@@ -254,6 +559,73 @@ func (s *Service) Choose(target routing.Target, id string) error {
 	next.Choices = slices.DeleteFunc(slices.Clone(next.Choices), func(choice store.Choice) bool { return choice.Target == target })
 	next.Choices = append(next.Choices, store.Choice{Target: target, ProfileID: id})
 	return s.commitLocked(next)
+}
+
+// SetChoice pins target to profileID in persistent choices and rebuilds routes,
+// even when no live dial has triggered s.conflict yet.
+func (s *Service) SetChoice(target routing.Target, profileID string) error {
+	normalized, err := routing.ParseTarget(target.Network, target.Address())
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return net.ErrClosed
+	}
+	index := s.profileIndex(profileID)
+	if index < 0 {
+		return errors.New("接入点已删除")
+	}
+	next := s.config
+	next.Choices = slices.DeleteFunc(slices.Clone(next.Choices), func(choice store.Choice) bool { return choice.Target == normalized })
+	next.Choices = append(next.Choices, store.Choice{Target: normalized, ProfileID: profileID})
+	if err := s.commitLocked(next); err != nil {
+		return err
+	}
+	s.logs.Addf(LogInfo, "已保存路由归属：%s -> %s", normalized.Address(), s.config.Profiles[index].Name)
+	return nil
+}
+
+// DeleteChoice removes a saved conflict choice for target, persists the update, and rebuilds routes.
+func (s *Service) DeleteChoice(target routing.Target) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return net.ErrClosed
+	}
+	if !slices.ContainsFunc(s.config.Choices, func(choice store.Choice) bool { return choice.Target == target }) {
+		return nil
+	}
+	next := s.config
+	next.Choices = slices.DeleteFunc(slices.Clone(next.Choices), func(choice store.Choice) bool { return choice.Target == target })
+	if err := s.commitLocked(next); err != nil {
+		return err
+	}
+	s.logs.Addf(LogInfo, "已移除路由归属：%s", target.Address())
+	return nil
+}
+
+// ExportConfigJSON returns pretty-printed JSON of the current non-secret configuration
+// (profiles, settings, and saved conflict choices).
+func (s *Service) ExportConfigJSON() ([]byte, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cfg := s.config
+	if cfg.Version == 0 {
+		cfg.Version = 1
+	}
+	if cfg.Profiles == nil {
+		cfg.Profiles = []store.Profile{}
+	} else {
+		cfg.Profiles = slices.Clone(cfg.Profiles)
+		for i := range cfg.Profiles {
+			cfg.Profiles[i].Disabled = maps.Clone(cfg.Profiles[i].Disabled)
+		}
+	}
+	cfg.Choices = slices.Clone(cfg.Choices)
+	cfg.Settings = store.NormalizeSettings(cfg.Settings)
+	return json.MarshalIndent(cfg, "", "  ")
 }
 
 func (s *Service) commitLocked(next store.Config) error {
@@ -281,12 +653,14 @@ func (s *Service) rebuildLocked() {
 	}
 	s.routes = routing.NewSnapshot(profiles, choices)
 	if s.conflict != nil {
+		prevTarget := s.conflict.Target
 		var conflict *routing.Conflict
 		_, err := s.routes.Select(s.conflict.Target)
 		if errors.As(err, &conflict) {
 			s.conflict = conflict
 		} else {
 			s.conflict = nil
+			s.logs.Addf(LogInfo, "路由归属冲突已解决：%s", prevTarget.Address())
 		}
 	}
 	for flow := range s.flows {
@@ -296,5 +670,6 @@ func (s *Service) rebuildLocked() {
 			_ = flow.Conn.Close()
 		}
 	}
+	s.activeFlows.Store(int64(len(s.flows)))
 	s.signalLocked()
 }

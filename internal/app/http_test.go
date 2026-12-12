@@ -9,10 +9,10 @@ import (
 	"testing"
 	"time"
 
-	"mingin/internal/app"
-	"mingin/internal/atrust"
-	"mingin/internal/routing"
-	"mingin/internal/store"
+	"nelan/internal/app"
+	"nelan/internal/atrust"
+	"nelan/internal/routing"
+	"nelan/internal/store"
 )
 
 func TestHTTPDirectFallbackDoesNotBypassDisabledRoutes(t *testing.T) {

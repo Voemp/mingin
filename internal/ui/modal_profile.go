@@ -1,0 +1,488 @@
+package workspace
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/ui"
+
+	"nelan/internal/app"
+	"nelan/internal/atrust"
+	"nelan/internal/store"
+	"nelan/internal/ui/kit"
+)
+
+func (w *workspace) renderProfileModal() {
+	kit.ModalFor(w.form, 480, func(draft *profileModalState, panel ui.Element) {
+		c := ui.Current()
+		modalAlive := true
+		var detectCancel context.CancelFunc
+		ui.OnCleanup(func() {
+			modalAlive = false
+			if detectCancel != nil {
+				detectCancel()
+			}
+		})
+
+		profile := draft.Profile
+		hasSavedPW := !draft.IsNew && w.service.HasSavedPassword(profile.ID)
+
+		name := ui.NewSignal(profile.Name)
+		gateway := ui.NewSignal(profile.Gateway)
+		methodLabel := ui.NewSignal(methodLabelFor(profile.Method))
+		username := ui.NewSignal(profile.Username)
+		password := ui.NewSignal("")
+		phone := ui.NewSignal(profile.Phone)
+		domain := ui.NewSignal(profile.Domain)
+		autoLogin := ui.NewSignal(profile.AutoLogin)
+		remember := ui.NewSignal(profile.Remember)
+
+		saving := ui.NewSignal(false)
+		detecting := ui.NewSignal(false)
+		detectFeedback := ui.NewSignal("")
+		detectErr := ui.NewSignal("")
+		detectedOpts := ui.NewSignalFunc([]atrust.AuthOption(nil), nil)
+		errMsg := ui.NewSignal("")
+
+		pwPlaceholder := "输入密码（安全存储）"
+		if hasSavedPW {
+			pwPlaceholder = "留空保持不变"
+		}
+
+		runDetect := func() {
+			if detecting.Peek() {
+				return
+			}
+			gw := strings.TrimSpace(gateway.Peek())
+			if gw == "" {
+				detectErr.Set("请先输入网关地址再执行检测")
+				detectFeedback.Set("")
+				return
+			}
+			detectErr.Set("")
+			detectFeedback.Set("")
+			detectedOpts.Set(nil)
+			detecting.Set(true)
+
+			if detectCancel != nil {
+				detectCancel()
+			}
+			var detectCtx context.Context
+			detectCtx, detectCancel = context.WithTimeout(w.ctx, 20*time.Second)
+
+			go func() {
+				opts, err := w.service.DetectGateway(detectCtx, gw)
+				c.Post(func() {
+					if !modalAlive || w.ctx.Err() != nil {
+						return
+					}
+					detecting.Set(false)
+					if err != nil {
+						detectErr.Set(err.Error())
+						kit.ToastError(c, err.Error())
+						return
+					}
+					detectedOpts.Set(slices.Clone(opts))
+					if len(opts) == 0 {
+						detectErr.Set("网关未返回可用的认证方式")
+						return
+					}
+					supportedCount := 0
+					unsupportedCount := 0
+					var firstSupported *atrust.AuthOption
+					for i := range opts {
+						if opts[i].Supported {
+							supportedCount++
+							if firstSupported == nil {
+								firstSupported = &opts[i]
+							}
+						} else {
+							unsupportedCount++
+						}
+					}
+					if firstSupported != nil {
+						methodLabel.Set(methodLabelFor(firstSupported.AuthType))
+						domain.Set(firstSupported.LoginDomain)
+						if unsupportedCount > 0 {
+							detectFeedback.Set(fmt.Sprintf("已检测到 %d 项受支持方式（另有 %d 项暂不支持）", supportedCount, unsupportedCount))
+						} else {
+							detectFeedback.Set(fmt.Sprintf("已检测到 %d 项受支持方式，已自动填入推荐配置", supportedCount))
+						}
+						kit.ToastSuccess(c, "网关认证方式检测完成")
+					} else {
+						detectErr.Set(fmt.Sprintf("网关返回了 %d 项认证方式，但当前均不受支持", len(opts)))
+						kit.ToastWarning(c, "网关未提供受支持的认证方式")
+					}
+				})
+			}()
+		}
+
+		submitSave := func() {
+			if saving.Peek() {
+				return
+			}
+			errMsg.Set("")
+			next := store.Profile{
+				ID:        profile.ID,
+				Name:      name.Peek(),
+				Gateway:   gateway.Peek(),
+				Method:    methodIDFor(methodLabel.Peek()),
+				Username:  username.Peek(),
+				Domain:    domain.Peek(),
+				Phone:     phone.Peek(),
+				Remember:  remember.Peek(),
+				AutoLogin: autoLogin.Peek(),
+			}
+			pw := password.Peek()
+			if next.Method == "auth/psw" && pw != "" {
+				next.Remember = true
+			}
+			saving.Set(true)
+			go func() {
+				err := w.service.SaveProfileWithPassword(next, pw)
+				c.Post(func() {
+					if !modalAlive || w.ctx.Err() != nil {
+						return
+					}
+					saving.Set(false)
+					if err != nil {
+						errMsg.Set(err.Error())
+						return
+					}
+					w.form.Set(nil)
+					if w.appsTabID.Peek() == "" {
+						w.appsTabID.Set(next.ID)
+					}
+					kit.ToastSuccess(c, "接入点已保存")
+				})
+			}()
+		}
+
+		title := "添加接入点"
+		if !draft.IsNew {
+			title = "编辑接入点"
+		}
+
+		panel.Key("modal-profile").Children(func() {
+			ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Justify(style.SpaceBetween), style.NoShrink(true)).Children(func() {
+				ui.Row().Style(style.Align(style.Center), style.Gap(8)).Children(func() {
+					kit.Icon(kit.IconServer, 18, kit.Tokens.AccentFg)
+					ui.Text(title).Style(kit.TextTitle)
+				})
+				kit.IconButton(kit.IconClose, "关闭",
+					kit.WithSize(kit.SizeSM),
+					kit.WithDisabled(saving),
+					kit.WithOnClick(func() { w.form.Set(nil) }),
+				)
+			})
+
+			ui.ScrollView().Style(style.Width(style.Fill), style.Grow(1), style.MinHeight(0)).Children(func() {
+				ui.Column().Style(style.Width(style.Fill), style.Gap(10), style.PaddingRight(2), style.PaddingBottom(4)).Children(func() {
+					kit.TextField(name,
+						kit.WithLabel("名称"),
+						kit.WithPlaceholder("例如：办公网 / 校园网"),
+						kit.WithKey("field-profile-name"),
+						kit.WithFullWidth(),
+					)
+
+					// Gateway + inline Detect button
+					ui.Row().Style(style.Width(style.Fill), style.Align(style.End), style.Gap(8)).Children(func() {
+						ui.Box().Style(style.Grow(1), style.MinWidth(0)).Children(func() {
+							kit.TextField(gateway,
+								kit.WithLabel("网关地址"),
+								kit.WithPlaceholder("vpn.example.com"),
+								kit.WithKey("field-profile-gateway"),
+								kit.WithFullWidth(),
+							)
+						})
+						kit.Button(func() string {
+							if detecting.Get() {
+								return "检测中"
+							}
+							return "检测"
+						},
+							kit.WithVariant(kit.ButtonSecondary),
+							kit.WithSize(kit.SizeMD),
+							kit.WithIcon(kit.IconSearch),
+							kit.WithKey("btn-detect-gateway"),
+							kit.WithDisabled(detecting),
+							kit.WithOnClick(runDetect),
+						)
+					})
+
+					// Detected options quick-fill pills
+					ui.Show(func() bool { return detectFeedback.Get() != "" }, func() {
+						ui.Text(detectFeedback).Style(kit.TextCaption, style.TextColor(kit.Tokens.Success))
+					})
+					ui.Show(func() bool { return detectErr.Get() != "" }, func() {
+						ui.Text(detectErr).Style(kit.TextCaption, style.TextColor(kit.Tokens.Danger))
+					})
+					ui.Show(func() bool { return len(detectedOpts.Get()) > 0 }, func() {
+						ui.Row().Style(style.Width(style.Fill), style.Wrap(true), style.Gap(6)).Children(func() {
+							ui.For(detectedOpts.Get, func(opt atrust.AuthOption) string {
+								return opt.AuthType + "|" + opt.LoginDomain + "|" + opt.AuthName
+							}, func(opt atrust.AuthOption) {
+								pillLabel := formatDetectedOption(opt)
+								if opt.Supported {
+									kit.Button(pillLabel,
+										kit.WithSize(kit.SizeSM),
+										kit.WithVariant(kit.ButtonSoftAccent),
+										kit.WithOnClick(func() {
+											methodLabel.Set(methodLabelFor(opt.AuthType))
+											domain.Set(opt.LoginDomain)
+										}),
+									)
+								} else {
+									kit.Button("不支持："+pillLabel,
+										kit.WithSize(kit.SizeSM),
+										kit.WithVariant(kit.ButtonSecondary),
+										kit.WithDisabled(true),
+									)
+								}
+							})
+						})
+					})
+
+					// Auth Method select
+					ui.Column().Style(style.Width(style.Fill), style.Gap(6)).Children(func() {
+						ui.Text("认证方式").Style(
+							style.FontSize(12.5),
+							style.FontWeight(style.Medium),
+							style.TextColor(kit.Tokens.TextSecondary),
+						)
+						kit.Select(methodLabel, loginMethodLabels,
+							kit.WithKey("field-profile-method"),
+							kit.WithAriaLabel("认证方式"),
+							kit.WithFullWidth(),
+						)
+					})
+
+					// Method-specific credentials
+					ui.Show(func() bool { return methodLabel.Get() == loginMethodLabels[0] }, func() {
+						ui.Row().Style(style.Width(style.Fill), style.Gap(10)).Children(func() {
+							ui.Box().Style(style.Grow(1), style.Basis(0), style.MinWidth(0)).Children(func() {
+								kit.TextField(username,
+									kit.WithLabel("账号"),
+									kit.WithPlaceholder("输入登录账号"),
+									kit.WithKey("field-profile-username"),
+									kit.WithFullWidth(),
+								)
+							})
+							ui.Box().Style(style.Grow(1), style.Basis(0), style.MinWidth(0)).Children(func() {
+								kit.TextField(password,
+									kit.WithLabel("密码"),
+									kit.WithPassword(true),
+									kit.WithPlaceholder(pwPlaceholder),
+									kit.WithKey("field-profile-password"),
+									kit.WithFullWidth(),
+								)
+							})
+						})
+					})
+
+					ui.Show(func() bool { return methodLabel.Get() == loginMethodLabels[1] }, func() {
+						kit.TextField(phone,
+							kit.WithLabel("手机号"),
+							kit.WithPlaceholder("输入接收短信的手机号"),
+							kit.WithKey("field-profile-phone"),
+							kit.WithFullWidth(),
+						)
+					})
+
+					kit.TextField(domain,
+						kit.WithLabel("认证域"),
+						kit.WithPlaceholder("认证域（可选）"),
+						kit.WithKey("field-profile-domain"),
+						kit.WithFullWidth(),
+					)
+
+					ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(18), style.Wrap(true), style.PaddingTop(2)).Children(func() {
+						kit.Checkbox(autoLogin, "应用启动时自动登录", "field-profile-autologin")
+						kit.Checkbox(remember, "记住登录信息", "field-profile-remember")
+					})
+				})
+			})
+
+			ui.Show(func() bool { return errMsg.Get() != "" }, func() {
+				ui.Text(errMsg).Style(kit.TextCaption, style.TextColor(kit.Tokens.Danger), style.NoShrink(true))
+			})
+
+			ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Justify(style.SpaceBetween), style.Gap(8), style.NoShrink(true)).Children(func() {
+				if !draft.IsNew {
+					isProfileActive := func() bool {
+						p := lookup(w.state.Get(), profile.ID)
+						return p.ID != "" && p.Status != app.Offline
+					}
+					ui.Row().Style(style.Align(style.Center), style.Gap(8), style.NoShrink(true)).Children(func() {
+						kit.Button("删除接入点",
+							kit.WithVariant(kit.ButtonGhost),
+							kit.WithSize(kit.SizeMD),
+							kit.WithIcon(kit.IconTrash),
+							kit.WithKey("btn-delete-profile-in-modal"),
+							kit.WithStyle(
+								style.TextColor(kit.Tokens.Danger),
+								style.Hover(style.Background(kit.Tokens.DangerSoft), style.TextColor(kit.Tokens.Danger)),
+							),
+							kit.WithDisabled(func() bool {
+								return saving.Get() || w.busy.Get() || isProfileActive()
+							}),
+							kit.WithOnClick(func() {
+								cur := lookup(w.state.Peek(), profile.ID)
+								if cur.ID != "" && cur.Status != app.Offline {
+									return
+								}
+								target := profile
+								if cur.ID != "" {
+									target = cur.Profile
+								}
+								w.form.Set(nil)
+								w.deleteTarget.Set(&target)
+							}),
+						)
+						ui.Show(isProfileActive, func() {
+							ui.Text("断开后可删除").Style(kit.TextCaption)
+						})
+					})
+				} else {
+					ui.Box()
+				}
+
+				ui.Row().Style(style.Align(style.Center), style.Gap(8), style.NoShrink(true)).Children(func() {
+					kit.Button("取消",
+						kit.WithVariant(kit.ButtonSecondary),
+						kit.WithSize(kit.SizeMD),
+						kit.WithKey("btn-cancel-profile"),
+						kit.WithDisabled(saving),
+						kit.WithOnClick(func() { w.form.Set(nil) }),
+					)
+					kit.Button("保存接入点",
+						kit.WithVariant(kit.ButtonPrimary),
+						kit.WithSize(kit.SizeMD),
+						kit.WithKey("btn-save-profile"),
+						kit.WithDisabled(saving),
+						kit.WithOnClick(submitSave),
+					)
+				})
+			})
+		})
+	}, kit.WithModalTitle("接入点设置"), kit.WithModalStyle(style.Padding(20), style.Gap(12)))
+}
+
+func formatDetectedOption(opt atrust.AuthOption) string {
+	base := opt.AuthType
+	if opt.Supported {
+		base = methodLabelFor(opt.AuthType)
+	} else if opt.AuthName != "" {
+		base = opt.AuthName + " (" + opt.AuthType + ")"
+	}
+	if opt.LoginDomain != "" {
+		return base + " · " + opt.LoginDomain
+	}
+	return base
+}
+
+func (w *workspace) renderDeleteProfileModal() {
+	kit.ModalFor(w.deleteTarget, 390, func(target *store.Profile, panel ui.Element) {
+		c := ui.Current()
+		panel.Key("modal-delete-profile").Children(func() {
+			ui.Row().Style(style.Align(style.Center), style.Gap(8)).Children(func() {
+				kit.Icon(kit.IconTrash, 18, kit.Tokens.Danger)
+				ui.Text("删除接入点？").Style(kit.TextTitle)
+			})
+			ui.Text("将移除「" + target.Name + "」的配置与已保存的凭据，此操作不可撤销。").Style(kit.TextMuted)
+			ui.Row().Style(style.Width(style.Fill), style.Justify(style.End), style.Gap(8)).Children(func() {
+				kit.Button("取消",
+					kit.WithVariant(kit.ButtonSecondary),
+					kit.WithSize(kit.SizeMD),
+					kit.WithKey("btn-delete-cancel"),
+					kit.WithDisabled(w.busy),
+					kit.WithOnClick(func() { w.deleteTarget.Set(nil) }),
+				)
+				kit.Button("确认删除",
+					kit.WithVariant(kit.ButtonDanger),
+					kit.WithSize(kit.SizeMD),
+					kit.WithKey("btn-delete-confirm"),
+					kit.WithDisabled(w.busy),
+					kit.WithOnClick(func() {
+						id := target.ID
+						w.deleteTarget.Set(nil)
+						w.run(func() error { return w.service.DeleteProfile(id) }, func() {
+							kit.ToastInfo(c, "已删除接入点")
+						})
+					}),
+				)
+			})
+		})
+	}, kit.WithModalTitle("删除接入点"))
+}
+
+func (w *workspace) renderLoginPasswordModal() {
+	kit.ModalFor(w.loginPasswordTarget, 390, func(profileID string, panel ui.Element) {
+		p := lookup(w.state.Peek(), profileID)
+		pw := ui.NewSignal("")
+		remember := ui.NewSignal(true)
+		errMsg := ui.NewSignal("")
+
+		submit := func() {
+			val := pw.Peek()
+			if val == "" {
+				errMsg.Set("请输入登录密码")
+				return
+			}
+			save := remember.Peek()
+			w.loginPasswordTarget.Set("")
+			w.run(func() error {
+				if save {
+					prof := p.Profile
+					prof.Remember = true
+					if err := w.service.SaveProfileWithPassword(prof, val); err != nil {
+						return err
+					}
+				}
+				return w.service.Connect(profileID, val)
+			}, nil)
+		}
+
+		panel.Key("modal-login-password").Children(func() {
+			ui.Row().Style(style.Align(style.Center), style.Gap(8)).Children(func() {
+				kit.Icon(kit.IconKey, 18, kit.Tokens.AccentFg)
+				ui.Text("输入登录密码").Style(kit.TextTitle)
+			})
+			ui.Text("接入点「" + p.Name + "」尚未保存密码，请输入密码以继续登录。").Style(kit.TextMuted)
+
+			kit.TextField(pw,
+				kit.WithLabel("密码"),
+				kit.WithPassword(true),
+				kit.WithPlaceholder("输入登录密码"),
+				kit.WithKey("field-login-password"),
+				kit.WithFullWidth(),
+				kit.WithOnSubmit(submit),
+			)
+
+			kit.Checkbox(remember, "保存密码以便下次自动登录", "field-login-remember")
+
+			ui.Show(func() bool { return errMsg.Get() != "" }, func() {
+				ui.Text(errMsg).Style(kit.TextCaption, style.TextColor(kit.Tokens.Danger))
+			})
+
+			ui.Row().Style(style.Width(style.Fill), style.Justify(style.End), style.Gap(8)).Children(func() {
+				kit.Button("取消",
+					kit.WithVariant(kit.ButtonSecondary),
+					kit.WithSize(kit.SizeMD),
+					kit.WithKey("btn-login-password-cancel"),
+					kit.WithOnClick(func() { w.loginPasswordTarget.Set("") }),
+				)
+				kit.Button("立即登录",
+					kit.WithVariant(kit.ButtonPrimary),
+					kit.WithSize(kit.SizeMD),
+					kit.WithKey("btn-login-password-submit"),
+					kit.WithOnClick(submit),
+				)
+			})
+		})
+	}, kit.WithModalTitle("输入登录密码"))
+}

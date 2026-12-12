@@ -6,12 +6,29 @@ import (
 	"net"
 	"net/netip"
 
-	"mingin/internal/routing"
+	"nelan/internal/routing"
+	"nelan/internal/store"
 )
 
-// DialHTTPContext applies the tunnel policy first. Only traffic with no known
-// gateway route may use the normal network.
+// DialHTTPContext applies the tunnel policy first and follows the configured
+// routing mode for unmatched traffic.
 func (s *Service) DialHTTPContext(ctx context.Context, network, address string) (net.Conn, error) {
+	if s.Settings().RoutingMode == store.RoutingModeOnlyApps {
+		return s.DialContext(ctx, network, address)
+	}
+	return s.dialTunnelOrDirect(ctx, network, address)
+}
+
+// DialSOCKSContext applies the tunnel policy first and follows the configured
+// routing mode for unmatched traffic.
+func (s *Service) DialSOCKSContext(ctx context.Context, network, address string) (net.Conn, error) {
+	if s.Settings().RoutingMode == store.RoutingModeBypassDirect {
+		return s.dialTunnelOrDirect(ctx, network, address)
+	}
+	return s.DialContext(ctx, network, address)
+}
+
+func (s *Service) dialTunnelOrDirect(ctx context.Context, network, address string) (net.Conn, error) {
 	conn, err := s.DialContext(ctx, network, address)
 	if !errors.Is(err, routing.ErrUnmatched) {
 		return conn, err

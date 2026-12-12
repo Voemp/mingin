@@ -127,7 +127,7 @@ func TestInstallRecordsJournalBeforeWriting(t *testing.T) {
 	if !slices.Equal(backend.routes, routesOf("10.0.0.0/8", "192.168.0.0/16")) {
 		t.Errorf("安装后路由表应为计划路由，实际 %+v", backend.routes)
 	}
-	// The journal stays while Mingin holds the routes, for crash recovery.
+	// The journal stays while nelan holds the routes, for crash recovery.
 	if _, err := os.Stat(journalPath); err != nil {
 		t.Errorf("安装后日志应保留：%v", err)
 	}
@@ -150,7 +150,7 @@ func TestInstallRefusesForeignRoute(t *testing.T) {
 }
 
 func TestInstallPreservesIdenticalExistingRoute(t *testing.T) {
-	// An identical pre-existing route remains outside Mingin’s ownership.
+	// An identical pre-existing route remains outside nelan’s ownership.
 	held := routesOf("10.0.0.0/8")
 	r, backend, journalPath := newFakeRoutes(t, held)
 	if err := r.Install(context.Background(), "utun3", testPrefixes()); err != nil {
@@ -249,7 +249,7 @@ func TestInstallRollsBackWhenResultIsUnknown(t *testing.T) {
 		t.Fatalf("应返回取消错误，实际：%v", err)
 	}
 	if len(backend.routes) != 0 {
-		t.Fatalf("取消后仍存在 Mingin 路由：%v", backend.routes)
+		t.Fatalf("取消后仍存在 nelan 路由：%v", backend.routes)
 	}
 	journalGone(t, journalPath)
 }
@@ -307,7 +307,7 @@ func TestRemoveProtectsUserModifiedRoute(t *testing.T) {
 	if err := r.Install(context.Background(), "utun3", testPrefixes()); err != nil {
 		t.Fatalf("Install: %v", err)
 	}
-	// The user replaces one of Mingin's routes mid-run.
+	// The user replaces one of nelan's routes mid-run.
 	backend.routes[0].Gateway = netip.MustParseAddr("192.168.1.1")
 	// Another route of the user exists alongside.
 	backend.routes = append(backend.routes, Route{Prefix: netip.MustParsePrefix("172.16.0.0/12"), Interface: "en0"})

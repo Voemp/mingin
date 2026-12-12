@@ -14,10 +14,10 @@ import (
 	"time"
 )
 
-// Route is one system route Mingin manages for the TUN data plane: the
+// Route is one system route nelan manages for the TUN data plane: the
 // destination prefix, the interface it points at, and the next hop. A zero
 // Gateway means the destination is directly reachable on the interface
-// (on-link), which is how Mingin installs every TUN route.
+// (on-link), which is how nelan installs every TUN route.
 type Route struct {
 	Prefix    netip.Prefix `json:"prefix"`
 	Interface string       `json:"interface"`
@@ -75,7 +75,7 @@ func openRoutes(journalPath string, backend routesBackend) (*Routes, error) {
 
 // Install directs the given IPv4 prefixes to interfaceName, one route at a
 // time. An existing route for any planned prefix that differs from the plan
-// is kept and the whole install is refused, so Mingin never overwrites a
+// is kept and the whole install is refused, so nelan never overwrites a
 // route another program owns. A route that already equals the plan is
 // reused and left in place on shutdown. The journal records each new route
 // before installation, so a crash or failed installation can be recovered.
@@ -108,7 +108,7 @@ func (r *Routes) Install(ctx context.Context, interfaceName string, prefixes []n
 		}
 	}
 	if len(conflicts) > 0 {
-		return fmt.Errorf("Mingin 不会覆盖已有路由，已保留原路由：%s", strings.Join(conflicts, "；"))
+		return fmt.Errorf("nelan 不会覆盖已有路由，已保留原路由：%s", strings.Join(conflicts, "；"))
 	}
 	entry := routesJournal{Version: journalVersion, Interface: interfaceName}
 	for _, route := range toInstall {
@@ -291,7 +291,7 @@ func writeAtomicFile(path string, data []byte) error {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
 	}
-	file, err := os.CreateTemp(dir, ".mingin-journal-*.json")
+	file, err := os.CreateTemp(dir, ".nelan-journal-*.json")
 	if err != nil {
 		return err
 	}

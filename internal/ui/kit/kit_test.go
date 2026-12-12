@@ -1,0 +1,655 @@
+package kit
+
+import (
+	"testing"
+	"time"
+
+	"github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/ui"
+)
+
+func assertCleanReactiveGraph(t *testing.T, tt *ui.Tester) {
+	t.Helper()
+	if got := tt.Untracked(); len(got) > 0 {
+		t.Errorf("unexpected untracked reads: %v", got)
+	}
+	if got := tt.StaticEffects(); len(got) > 0 {
+		t.Errorf("unexpected static effects: %v", got)
+	}
+	if got := tt.OwnedWrites(); len(got) > 0 {
+		t.Errorf("unexpected owned writes: %v", got)
+	}
+}
+
+func TestIconsAndThemeLightDark(t *testing.T) {
+	icons := []*ui.SVG{
+		IconHome, IconApps, IconLogs, IconSettings,
+		IconSidebarCollapse, IconSidebarExpand, IconPlus, IconCopy,
+		IconCheck, IconRefresh, IconSearch, IconEdit,
+		IconTrash, IconPower, IconLogOut, IconShield,
+		IconGlobe, IconServer, IconExternalLink, IconClose,
+		IconChevronDown, IconAlert, IconCheckCircle, IconInfo,
+		IconBell, IconKey, IconTerminal,
+	}
+	for i, ic := range icons {
+		if ic == nil {
+			t.Fatalf("icon %d is nil", i)
+		}
+	}
+
+	light := LightTheme()
+	dark := DarkTheme()
+	if light.Dark || !dark.Dark {
+		t.Fatalf("unexpected theme Dark flags: light=%v dark=%v", light.Dark, dark.Dark)
+	}
+	wantLightAccent := style.Hex("#4F80E3")
+	wantDarkAccent := style.Hex("#6392F2")
+	if light.Accent != wantLightAccent || dark.Accent != wantDarkAccent {
+		t.Fatalf("unexpected theme accents: light=%v dark=%v want=(%v,%v)", light.Accent, dark.Accent, wantLightAccent, wantDarkAccent)
+	}
+	if light.Resolve(Tokens.Accent) != wantLightAccent || dark.Resolve(Tokens.Accent) != wantDarkAccent {
+		t.Fatalf("unexpected Tokens.Accent: light=%v dark=%v want=(%v,%v)", light.Resolve(Tokens.Accent), dark.Resolve(Tokens.Accent), wantLightAccent, wantDarkAccent)
+	}
+	if light.Resolve(Tokens.AccentFg) == wantLightAccent || !Tokens.AccentFg.IsSet() {
+		t.Fatalf("expected high-contrast Tokens.AccentFg for soft surfaces, got %v", light.Resolve(Tokens.AccentFg))
+	}
+	if !Tokens.AccentBorder.IsSet() || light.Resolve(Tokens.AccentBorder) != style.Hex("#BDD3FC") {
+		t.Fatalf("unexpected Tokens.AccentBorder: %v", light.Resolve(Tokens.AccentBorder))
+	}
+
+	var c *ui.Context
+	tt := ui.NewTester(func() {
+		c = ui.Current()
+		c.SetTheme(LightTheme())
+		ui.Column().Style(style.Background(Tokens.WindowBg), style.Padding(16), style.Gap(12)).Children(func() {
+			FloatingMainCard(func() {
+				Card(func() {
+					ui.Row().Style(style.Gap(8)).Children(func() {
+						for _, ic := range icons {
+							Icon(ic, 16, Tokens.TextPrimary)
+						}
+					})
+					StatusBadge("Connected", ToneSuccess)
+					StatusBadge("Connecting", ToneWarning)
+					StatusBadge("Error", ToneDanger)
+					StatusBadge("Idle", ToneNeutral)
+					StatusBadge("Active", ToneAccent)
+					StatusBadgeDynamic("Dynamic", func() StatusTone { return ToneAccent })
+				})
+				EmptyState(IconApps, "No Apps", "Add a profile to get started.", func() {
+					Button("Add Profile", WithVariant(ButtonPrimary), WithIcon(IconPlus))
+				})
+			})
+		})
+	}, 720, 480)
+
+	// Toggle Light and Dark mode and verify rendering succeeds cleanly.
+	tt.SetDark(true)
+	c.Post(func() { c.SetTheme(DarkTheme()) })
+	tt.Frame()
+	if img := tt.Image(); img == nil || img.Bounds().Dx() == 0 {
+		t.Fatal("dark mode render produced empty image")
+	}
+
+	tt.SetDark(false)
+	c.Post(func() { c.SetTheme(LightTheme()) })
+	tt.Frame()
+	if !tt.HasText("Connected") || !tt.HasText("No Apps") {
+		t.Fatalf("missing expected texts in card: %v", tt.Texts())
+	}
+	assertCleanReactiveGraph(t, tt)
+}
+
+func TestButtonAndIconButton(t *testing.T) {
+	clicks := 0
+	disabled := ui.NewSignal(false)
+	label := ui.NewSignal("Save")
+	iconClicks := 0
+
+	tt := ui.NewTester(func() {
+		ui.Column().Style(style.Padding(16), style.Gap(8)).Children(func() {
+			Button(label,
+				WithVariant(ButtonPrimary),
+				WithSize(SizeMD),
+				WithIcon(IconCheck),
+				WithDisabled(disabled),
+				WithOnClick(func() { clicks++ }),
+			)
+			Button("Danger", WithVariant(ButtonDanger), WithSize(SizeSM))
+			Button("Soft", WithVariant(ButtonSoftAccent), WithSize(SizeLG), WithFullWidth())
+			IconButton(IconCopy, "Copy Address", WithOnClick(func() { iconClicks++ }))
+		})
+	}, 400, 300)
+
+	if err := tt.Click("Save"); err != nil {
+		t.Fatalf("click Save: %v", err)
+	}
+	if clicks != 1 {
+		t.Fatalf("clicks = %d, want 1", clicks)
+	}
+
+	label.Set("Saved")
+	tt.Frame()
+	if !tt.HasText("Saved") {
+		t.Fatalf("expected reactive label Saved, got %v", tt.Texts())
+	}
+
+	disabled.Set(true)
+	tt.Frame()
+	_ = tt.Click("Saved")
+	if clicks != 1 {
+		t.Fatalf("disabled button clicked: clicks = %d", clicks)
+	}
+
+	if err := tt.Click("Copy Address"); err != nil {
+		t.Fatalf("click Copy Address: %v", err)
+	}
+	if iconClicks != 1 {
+		t.Fatalf("iconClicks = %d, want 1", iconClicks)
+	}
+
+	assertCleanReactiveGraph(t, tt)
+}
+
+func TestSwitchAndControlledSwitch(t *testing.T) {
+	direct := ui.NewSignal(false)
+	ctrlOn := ui.NewSignal(false)
+	ctrlDisabled := ui.NewSignal(false)
+	ctrlClicks := 0
+
+	tt := ui.NewTester(func() {
+		ui.Column().Style(style.Padding(16), style.Gap(12)).Children(func() {
+			Switch(direct, "Auto Connect")
+			ControlledSwitch(
+				ctrlOn.Get,
+				ctrlDisabled.Get,
+				func() {
+					ctrlClicks++
+					// Simulate async success only when explicitly resolved later.
+				},
+				"System Proxy",
+				"proxy-switch",
+			)
+		})
+	}, 400, 240)
+
+	if err := tt.Click("Auto Connect"); err != nil {
+		t.Fatalf("click Auto Connect: %v", err)
+	}
+	tt.Frame()
+	if !direct.Peek() {
+		t.Fatal("Switch did not toggle direct signal to true")
+	}
+	tt.Advance(220 * time.Millisecond)
+
+	if err := tt.Click("System Proxy"); err != nil {
+		t.Fatalf("click System Proxy: %v", err)
+	}
+	tt.Frame()
+	if ctrlClicks != 1 {
+		t.Fatalf("ctrlClicks = %d, want 1", ctrlClicks)
+	}
+	if ctrlOn.Peek() {
+		t.Fatal("ControlledSwitch mutated ctrlOn prematurely")
+	}
+
+	ctrlOn.Set(true)
+	tt.Frame()
+	if !tt.Checked("System Proxy") {
+		t.Fatal("ControlledSwitch did not reflect ctrlOn = true")
+	}
+	tt.Advance(220 * time.Millisecond)
+
+	ctrlDisabled.Set(true)
+	tt.Frame()
+	_ = tt.Click("System Proxy")
+	if ctrlClicks != 1 {
+		t.Fatalf("disabled ControlledSwitch fired click: %d", ctrlClicks)
+	}
+
+	assertCleanReactiveGraph(t, tt)
+}
+
+func TestSelectAndSelectDynamic(t *testing.T) {
+	selected := ui.NewSignal("auth/psw")
+	methods := ui.NewSignalFunc([]string{"auth/psw", "auth/sms"}, nil)
+	dynSelected := ui.NewSignal("")
+
+	tt := ui.NewTester(func() {
+		ui.Column().Style(style.Padding(16), style.Gap(12)).Children(func() {
+			Select(selected, []string{"auth/psw", "auth/cas", "auth/oauth2"}, WithAriaLabel("Auth Method"))
+			SelectDynamic(dynSelected, methods.Get, WithPlaceholder("Choose method"), WithAriaLabel("Dynamic Method"))
+		})
+	}, 480, 360)
+
+	if err := tt.Click("Auth Method"); err != nil {
+		t.Fatalf("open Select: %v", err)
+	}
+	tt.Advance(200 * time.Millisecond)
+	if !tt.HasText("auth/cas") {
+		t.Fatalf("expected option auth/cas when popup open, texts=%v", tt.Texts())
+	}
+	if err := tt.Click("auth/cas"); err != nil {
+		t.Fatalf("pick auth/cas: %v", err)
+	}
+	tt.Advance(220 * time.Millisecond)
+	if selected.Peek() != "auth/cas" {
+		t.Fatalf("selected = %q, want auth/cas", selected.Peek())
+	}
+
+	// Dynamic options change before opening.
+	methods.Set([]string{"auth/psw", "auth/totp"})
+	if err := tt.Click("Dynamic Method"); err != nil {
+		t.Fatalf("open SelectDynamic: %v", err)
+	}
+	tt.Advance(200 * time.Millisecond)
+	if !tt.HasText("auth/totp") {
+		t.Fatalf("expected dynamic option auth/totp, texts=%v", tt.Texts())
+	}
+	if err := tt.Click("auth/totp"); err != nil {
+		t.Fatalf("pick auth/totp: %v", err)
+	}
+	tt.Advance(220 * time.Millisecond)
+	if dynSelected.Peek() != "auth/totp" {
+		t.Fatalf("dynSelected = %q, want auth/totp", dynSelected.Peek())
+	}
+
+	assertCleanReactiveGraph(t, tt)
+}
+
+func TestTabsSelectionAnimationAndDynamicChanges(t *testing.T) {
+	selected := ui.NewSignal("a")
+	items := ui.NewSignalFunc([]TabItem{
+		{ID: "a", Label: "Campus"},
+		{ID: "b", Label: "Library", Badge: "3"},
+		{ID: "c", Label: "Lab"},
+	}, nil)
+
+	tt := ui.NewTester(func() {
+		ui.Column().Style(style.Padding(16), style.Gap(12), style.Width(style.Fill)).Children(func() {
+			Tabs(selected, items.Get, WithAriaLabel("Profiles"))
+		})
+	}, 500, 200)
+
+	if !tt.Checked("Campus") {
+		t.Fatal("initial tab Campus should be checked")
+	}
+
+	if err := tt.Click("Library"); err != nil {
+		t.Fatalf("click Library tab: %v", err)
+	}
+	tt.Frame()
+	if selected.Peek() != "b" || !tt.Checked("Library") {
+		t.Fatalf("selected = %q, checked(Library)=%v", selected.Peek(), tt.Checked("Library"))
+	}
+	// Mid-flight animation should request frames.
+	tt.Advance(80 * time.Millisecond)
+	if !tt.FrameRequested() {
+		t.Fatal("expected sliding tab pill to request animation frames mid-transition")
+	}
+	// Finish 200ms transition.
+	tt.Advance(160 * time.Millisecond)
+	if tt.FrameRequested() {
+		t.Fatal("expected sliding tab pill to settle with no more frames requested")
+	}
+
+	// Dynamic add/remove/rename of tabs should not panic or break.
+	items.Set([]TabItem{
+		{ID: "b", Label: "Library Pro", Badge: "5"},
+		{ID: "d", Label: "Remote"},
+	})
+	tt.Frame()
+	tt.Advance(240 * time.Millisecond)
+	if !tt.HasText("Library Pro") || !tt.HasText("Remote") {
+		t.Fatalf("expected updated tab labels, got %v", tt.Texts())
+	}
+
+	// ReduceMotion selects immediately without position/pill motion.
+	tt.SetReduceMotion(true)
+	if err := tt.Click("Remote"); err != nil {
+		t.Fatalf("click Remote tab: %v", err)
+	}
+	tt.Frame()
+	if selected.Peek() != "d" || !tt.Checked("Remote") {
+		t.Fatalf("selected = %q, checked=%v; want d/true", selected.Peek(), tt.Checked("Remote"))
+	}
+	tt.Advance(200 * time.Millisecond)
+	if tt.FrameRequested() {
+		t.Fatal("expected tabs to be settled after color transition")
+	}
+
+	assertCleanReactiveGraph(t, tt)
+}
+
+func TestTextFieldAndCheckbox(t *testing.T) {
+	val := ui.NewSignal("")
+	secret := ui.NewSignal("1234")
+	errSig := ui.NewSignal("")
+	checked := ui.NewSignal(false)
+	submitted := 0
+
+	tt := ui.NewTester(func() {
+		ui.Column().Style(style.Padding(16), style.Gap(12), style.Width(320)).Children(func() {
+			TextField(val,
+				WithLabel("Gateway"),
+				WithPlaceholder("https://vpn.example.edu"),
+				WithLeadingIcon(IconGlobe),
+				WithError(errSig),
+				WithKey("gateway-input"),
+				WithFullWidth(),
+				WithOnSubmit(func() { submitted++ }),
+			)
+			TextField(secret,
+				WithLabel("PIN"),
+				WithPassword(true),
+				WithReadOnly(true),
+			)
+			Checkbox(checked, "Remember password", "remember-box")
+		})
+	}, 400, 300)
+
+	if err := tt.Click("Gateway"); err != nil {
+		t.Fatalf("click Gateway input: %v", err)
+	}
+	tt.Type("vpn.test")
+	tt.Key(0, ui.KeyEnter)
+	tt.Frame()
+	if val.Peek() != "vpn.test" {
+		t.Fatalf("val = %q, want vpn.test", val.Peek())
+	}
+	if submitted != 1 {
+		t.Fatalf("submitted = %d, want 1", submitted)
+	}
+
+	errSig.Set("Invalid URL")
+	tt.Frame()
+	if !tt.HasText("Invalid URL") {
+		t.Fatalf("expected error text, got %v", tt.Texts())
+	}
+
+	if err := tt.Click("Remember password"); err != nil {
+		t.Fatalf("click checkbox: %v", err)
+	}
+	tt.Frame()
+	if !checked.Peek() {
+		t.Fatal("checkbox did not toggle checked")
+	}
+
+	assertCleanReactiveGraph(t, tt)
+}
+
+func TestModalAndModalFor(t *testing.T) {
+	open := ui.NewSignal(false)
+	locked := ui.NewSignal(false)
+	item := ui.NewSignal("")
+
+	tt := ui.NewTester(func() {
+		ui.Column().Style(style.Padding(16), style.Gap(8)).Children(func() {
+			Button("Open Modal", WithOnClick(func() { open.Set(true) }))
+			Button("Edit Item", WithOnClick(func() { item.Set("Profile A") }))
+		})
+		Modal(open, 360, func(panel ui.Element) {
+			ui.Text("Confirm Action")
+			Button("Close Modal", WithOnClick(func() { open.Set(false) }))
+		}, WithModalLocked(locked), WithModalTitle("Confirm"))
+		ModalFor(item, 360, func(v string, panel ui.Element) {
+			ui.Text("Editing " + v)
+			Button("Done", WithOnClick(func() { item.Set("") }))
+		})
+	}, 600, 400)
+
+	if err := tt.Click("Open Modal"); err != nil {
+		t.Fatalf("click Open Modal: %v", err)
+	}
+	tt.Advance(250 * time.Millisecond)
+	if !tt.HasText("Confirm Action") {
+		t.Fatalf("modal content not visible: %v", tt.Texts())
+	}
+
+	// Escape closes unlocked modal.
+	tt.Key(0, ui.KeyEscape)
+	tt.Advance(250 * time.Millisecond)
+	if open.Peek() {
+		t.Fatal("Escape should close unlocked modal")
+	}
+
+	// Locked modal refuses Escape.
+	locked.Set(true)
+	open.Set(true)
+	tt.Advance(250 * time.Millisecond)
+	tt.Key(0, ui.KeyEscape)
+	tt.Advance(50 * time.Millisecond)
+	if !open.Peek() {
+		t.Fatal("locked modal should stay open on Escape")
+	}
+	locked.Set(false)
+	if err := tt.Click("Close Modal"); err != nil {
+		t.Fatalf("click Close Modal: %v", err)
+	}
+	tt.Advance(250 * time.Millisecond)
+	if open.Peek() {
+		t.Fatal("Close Modal button should close modal")
+	}
+
+	// ModalFor opens for non-zero value and closes when cleared.
+	if err := tt.Click("Edit Item"); err != nil {
+		t.Fatalf("click Edit Item: %v", err)
+	}
+	tt.Advance(250 * time.Millisecond)
+	if !tt.HasText("Editing Profile A") {
+		t.Fatalf("ModalFor content missing: %v", tt.Texts())
+	}
+	if err := tt.Click("Done"); err != nil {
+		t.Fatalf("click Done: %v", err)
+	}
+	tt.Advance(250 * time.Millisecond)
+	if item.Peek() != "" {
+		t.Fatalf("item = %q, want empty", item.Peek())
+	}
+
+	assertCleanReactiveGraph(t, tt)
+}
+
+func TestToastViewportAndAutoDismiss(t *testing.T) {
+	tt := ui.NewTester(func() {
+		c := ui.Current()
+		MountToastViewport()
+		ui.Column().Style(style.Padding(16), style.Gap(8)).Children(func() {
+			Button("Show Success", WithOnClick(func() { ToastSuccess(c, "Connected") }))
+			Button("Show Error", WithOnClick(func() { ToastError(c, "Auth failed") }))
+			Button("Show Info", WithOnClick(func() { ToastInfo(c, "Checking") }))
+			Button("Show Warning", WithOnClick(func() { ToastWarning(c, "Expiring") }))
+		})
+	}, 640, 420)
+
+	if err := tt.Click("Show Success"); err != nil {
+		t.Fatalf("click Show Success: %v", err)
+	}
+	tt.Advance(250 * time.Millisecond)
+	if !tt.HasText("Connected") {
+		t.Fatalf("expected toast text Connected, got %v", tt.Texts())
+	}
+
+	// Auto-dismiss after default 4s timeout + exit animation.
+	tt.Advance(4500 * time.Millisecond)
+	if tt.HasText("Connected") {
+		t.Fatalf("expected toast to auto-dismiss after timeout, texts=%v", tt.Texts())
+	}
+
+	if err := tt.Click("Show Error"); err != nil {
+		t.Fatalf("click Show Error: %v", err)
+	}
+	tt.Advance(250 * time.Millisecond)
+	if !tt.HasText("Auth failed") {
+		t.Fatalf("expected error toast text, got %v", tt.Texts())
+	}
+
+	assertCleanReactiveGraph(t, tt)
+}
+
+func TestUniformButtonAndBadgeHeights(t *testing.T) {
+	checkButtons := func(sz ButtonSize, wantH float32) {
+		t.Helper()
+		var els []ui.Element
+		tt := ui.NewTester(func() {
+			ui.Row().Style(style.Padding(12), style.Gap(8), style.Align(style.Center)).Children(func() {
+				els = append(els,
+					Button("Primary", WithVariant(ButtonPrimary), WithSize(sz)),
+					Button("Secondary", WithVariant(ButtonSecondary), WithSize(sz), WithIcon(IconEdit)),
+					Button("Soft", WithVariant(ButtonSoftAccent), WithSize(sz), WithIcon(IconPower)),
+					Button("Danger", WithVariant(ButtonDanger), WithSize(sz)),
+					Button("Ghost", WithVariant(ButtonGhost), WithSize(sz)),
+					IconButton(IconTrash, "Delete", WithSize(sz)),
+					IconButton(IconCopy, "Copy", WithVariant(ButtonSecondary), WithSize(sz)),
+				)
+			})
+		}, 760, 120)
+
+		for i, el := range els {
+			h := el.LayoutBounds().H
+			if h != wantH {
+				t.Fatalf("size=%v button[%d] height = %v, want %v", sz, i, h, wantH)
+			}
+		}
+		assertCleanReactiveGraph(t, tt)
+	}
+
+	checkButtons(SizeSM, 32)
+	checkButtons(SizeMD, 36)
+	checkButtons(SizeLG, 40)
+
+	var badges []ui.Element
+	tt := ui.NewTester(func() {
+		ui.Row().Style(style.Padding(12), style.Gap(8), style.Align(style.Center)).Children(func() {
+			badges = append(badges,
+				StatusBadge("已连接", ToneSuccess),
+				StatusBadgeDynamic("连接中", func() StatusTone { return ToneWarning }),
+				StatusBadgeLive("待机", func() StatusTone { return ToneNeutral }, func() bool { return false }),
+				Badge("开机自启", ToneAccent),
+				Badge("4 个应用", ToneNeutral),
+			)
+		})
+	}, 600, 100)
+
+	for i, b := range badges {
+		h := b.LayoutBounds().H
+		if h != 22 {
+			t.Fatalf("badge[%d] height = %v, want 22", i, h)
+		}
+	}
+	assertCleanReactiveGraph(t, tt)
+}
+
+func TestLiveDotPulseAndReduceMotion(t *testing.T) {
+	tone := ui.NewSignal(ToneSuccess)
+	pulse := ui.NewSignal(true)
+
+	tt := ui.NewTester(func() {
+		ui.Row().Style(style.Padding(16), style.Gap(12), style.Align(style.Center)).Children(func() {
+			LiveDot(tone.Get, pulse.Get)
+			// Static closures and nil closures must also keep StaticEffects empty.
+			LiveDot(func() StatusTone { return ToneAccent }, func() bool { return false })
+			LiveDot(nil, nil)
+			StatusBadgeDynamic("已连接", tone.Get)
+		})
+	}, 360, 120)
+
+	// Active pulse requests animation frames and renders cleanly.
+	tt.Advance(200 * time.Millisecond)
+	if !tt.FrameRequested() {
+		t.Fatal("expected pulsing LiveDot to request animation frames")
+	}
+	if img := tt.Image(); img == nil || img.Bounds().Dx() == 0 {
+		t.Fatal("LiveDot pulse render produced empty image")
+	}
+
+	// Switching tone while pulsing keeps clean reactive graph.
+	tone.Set(ToneWarning)
+	tt.Advance(200 * time.Millisecond)
+	if !tt.FrameRequested() {
+		t.Fatal("expected LiveDot to continue pulsing on ToneWarning")
+	}
+
+	// Disabling pulse stops animation frames.
+	pulse.Set(false)
+	tone.Set(ToneNeutral)
+	tt.Frame()
+	if tt.FrameRequested() {
+		t.Fatal("expected LiveDot to stop requesting frames when pulse is false")
+	}
+
+	// Re-enabling pulse and enabling ReduceMotion stops animation frames.
+	pulse.Set(true)
+	tone.Set(ToneSuccess)
+	tt.Frame()
+	tt.SetReduceMotion(true)
+	tt.Advance(32 * time.Millisecond)
+	if tt.FrameRequested() {
+		t.Fatal("expected LiveDot to stop requesting frames under ReduceMotion")
+	}
+
+	// Disabling ReduceMotion resumes pulsing cleanly.
+	tt.SetReduceMotion(false)
+	tt.Advance(32 * time.Millisecond)
+	if !tt.FrameRequested() {
+		t.Fatal("expected LiveDot to resume pulsing when ReduceMotion is turned off")
+	}
+
+	assertCleanReactiveGraph(t, tt)
+}
+
+func TestIconTileAndHeroGradient(t *testing.T) {
+	tileTone := ui.NewSignal(ToneAccent)
+	var tile32, tile36, tileDyn, heroBox ui.Element
+	var c *ui.Context
+
+	tt := ui.NewTester(func() {
+		c = ui.Current()
+		c.SetTheme(LightTheme())
+		ui.Column().Style(style.Padding(16), style.Gap(12)).Children(func() {
+			heroBox = ui.Box().Style(
+				style.Width(320),
+				style.Height(96),
+				style.Radius(14),
+				style.Padding(16),
+				ui.GradientFill(HeroGradient),
+			).Children(func() {
+				ui.Text("Roxy Hero").Style(style.TextColor(Tokens.AccentText))
+			})
+			ui.Box().Style(
+				style.Width(320),
+				style.Height(48),
+				style.Radius(12),
+				ui.GradientFill(HeroCardGradient(false)),
+			)
+			ui.Row().Style(style.Gap(10), style.Align(style.Center)).Children(func() {
+				tile32 = IconTile(IconGlobe, ToneSuccess, 32)
+				tile36 = IconTile(IconServer, ToneWarning, 36)
+				tileDyn = IconTileDynamic(IconShield, tileTone.Get, 36)
+			})
+		})
+	}, 420, 320)
+
+	if b := tile32.LayoutBounds(); b.W != 32 || b.H != 32 {
+		t.Fatalf("tile32 bounds = %+v, want 32x32", b)
+	}
+	if b := tile36.LayoutBounds(); b.W != 36 || b.H != 36 {
+		t.Fatalf("tile36 bounds = %+v, want 36x36", b)
+	}
+	if b := tileDyn.LayoutBounds(); b.W != 36 || b.H != 36 {
+		t.Fatalf("tileDyn bounds = %+v, want 36x36", b)
+	}
+	if b := heroBox.LayoutBounds(); b.W != 320 || b.H != 96 {
+		t.Fatalf("heroBox bounds = %+v, want 320x96", b)
+	}
+
+	tileTone.Set(ToneDanger)
+	tt.SetDark(true)
+	c.Post(func() { c.SetTheme(DarkTheme()) })
+	tt.Frame()
+	if img := tt.Image(); img == nil || img.Bounds().Dx() == 0 {
+		t.Fatal("dark hero gradient render produced empty image")
+	}
+
+	assertCleanReactiveGraph(t, tt)
+}

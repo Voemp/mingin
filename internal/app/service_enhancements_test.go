@@ -1,0 +1,630 @@
+package app_test
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net"
+	"net/netip"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"golang.org/x/net/proxy"
+
+	"nelan/internal/app"
+	"nelan/internal/atrust"
+	"nelan/internal/routing"
+	"nelan/internal/store"
+)
+
+type memorySecrets struct {
+	mu   sync.Mutex
+	data map[string][]byte
+	fail bool
+}
+
+func newMemorySecrets() *memorySecrets {
+	return &memorySecrets{data: make(map[string][]byte)}
+}
+
+func (m *memorySecrets) Get(key string) ([]byte, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.fail {
+		return nil, errors.New("secrets unavailable")
+	}
+	val, ok := m.data[key]
+	if !ok {
+		return nil, errors.New("not found")
+	}
+	return append([]byte(nil), val...), nil
+}
+
+func (m *memorySecrets) Set(key string, value []byte) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.fail {
+		return errors.New("secrets unavailable")
+	}
+	m.data[key] = append([]byte(nil), value...)
+	return nil
+}
+
+func (m *memorySecrets) Delete(key string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.data, key)
+	return nil
+}
+
+func TestSaveProfileWithPasswordAndHasSavedPassword(t *testing.T) {
+	secrets := newMemorySecrets()
+	var seenPassword string
+	service, err := app.Open(filepath.Join(t.TempDir(), "config.json"), secrets, func(_ context.Context, settings atrust.Settings, _ func(context.Context, atrust.Challenge) (atrust.Answer, error)) (app.Session, error) {
+		seenPassword = settings.Password
+		return gateway{label: "A"}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+
+	profile := store.Profile{
+		ID:       "p1",
+		Name:     "Campus",
+		Gateway:  "vpn.example.edu",
+		Method:   "auth/psw",
+		Username: "alice",
+	}
+	if err := service.SaveProfileWithPassword(profile, "secret-123"); err != nil {
+		t.Fatal(err)
+	}
+	if !service.HasSavedPassword("p1") {
+		t.Fatal("expected HasSavedPassword to be true")
+	}
+	if val, err := secrets.Get("p1.password"); err != nil || string(val) != "secret-123" {
+		t.Fatalf("secrets password = %q, err = %v", val, err)
+	}
+	// Editing without entering password preserves existing saved password when identity unchanged.
+	profile.Name = "Campus Renamed"
+	profile.Remember = true
+	if err := service.SaveProfileWithPassword(profile, ""); err != nil {
+		t.Fatal(err)
+	}
+	if !service.HasSavedPassword("p1") {
+		t.Fatal("expected saved password to persist across non-identity edit")
+	}
+	if err := service.Connect("p1", ""); err != nil {
+		t.Fatal(err)
+	}
+	waitForOnline(t, service)
+	if seenPassword != "secret-123" {
+		t.Fatalf("connector got password %q, want secret-123", seenPassword)
+	}
+	// Disconnect and turn off Remember -> clears saved password.
+	if err := service.Disconnect("p1", false); err != nil {
+		t.Fatal(err)
+	}
+	profile.Remember = false
+	if err := service.SaveProfileWithPassword(profile, ""); err != nil {
+		t.Fatal(err)
+	}
+	if service.HasSavedPassword("p1") {
+		t.Fatal("expected saved password to be cleared when Remember turned off")
+	}
+}
+
+func TestSaveProfileWithPasswordInMemoryWhenSecretsUnavailable(t *testing.T) {
+	var seenPassword string
+	service, err := app.Open(filepath.Join(t.TempDir(), "config.json"), nil, func(_ context.Context, settings atrust.Settings, _ func(context.Context, atrust.Challenge) (atrust.Answer, error)) (app.Session, error) {
+		seenPassword = settings.Password
+		return gateway{label: "A"}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+
+	if err := service.SaveProfileWithPassword(store.Profile{
+		ID: "p1", Name: "Mem", Gateway: "vpn.example.org", Method: "auth/psw", Username: "bob",
+	}, "mem-pass"); err != nil {
+		t.Fatal(err)
+	}
+	if !service.HasSavedPassword("p1") {
+		t.Fatal("expected in-memory password to report saved")
+	}
+	if err := service.Connect("p1", ""); err != nil {
+		t.Fatal(err)
+	}
+	waitForOnline(t, service)
+	if seenPassword != "mem-pass" {
+		t.Fatalf("got password %q, want mem-pass", seenPassword)
+	}
+}
+
+func TestStartAutoLoginAndDetectGateway(t *testing.T) {
+	var mu sync.Mutex
+	connected := make(map[string]int)
+	service, err := app.Open(filepath.Join(t.TempDir(), "config.json"), nil, func(_ context.Context, settings atrust.Settings, _ func(context.Context, atrust.Challenge) (atrust.Answer, error)) (app.Session, error) {
+		mu.Lock()
+		connected[settings.Username]++
+		mu.Unlock()
+		return gateway{label: settings.Username}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+
+	service.SetDetector(func(_ context.Context, gw string) ([]atrust.AuthOption, error) {
+		return []atrust.AuthOption{{AuthType: "auth/psw", AuthName: "密码", Supported: true}}, nil
+	})
+	opts, err := service.DetectGateway(context.Background(), "vpn.example.org")
+	if err != nil || len(opts) != 1 || opts[0].AuthType != "auth/psw" {
+		t.Fatalf("DetectGateway = (%+v, %v)", opts, err)
+	}
+
+	if err := service.SaveProfile(store.Profile{ID: "auto", Name: "Auto", Gateway: "vpn.example.org", Username: "auto", AutoLogin: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.SaveProfile(store.Profile{ID: "manual", Name: "Manual", Gateway: "vpn.example.org", Username: "manual", AutoLogin: false}); err != nil {
+		t.Fatal(err)
+	}
+	service.StartAutoLogin()
+	// Calling again while connecting/online should not launch duplicate login.
+	service.StartAutoLogin()
+
+	deadline := time.After(3 * time.Second)
+	for {
+		state := service.State()
+		if state.Profiles[0].Status == app.Online {
+			break
+		}
+		select {
+		case <-service.Changes():
+		case <-deadline:
+			t.Fatal("auto-login profile did not come online")
+		}
+	}
+	if service.State().Profiles[1].Status != app.Offline {
+		t.Fatal("manual profile should remain offline")
+	}
+	mu.Lock()
+	autoCount := connected["auto"]
+	manualCount := connected["manual"]
+	mu.Unlock()
+	if autoCount != 1 || manualCount != 0 {
+		t.Fatalf("unexpected connect counts: auto=%d manual=%d", autoCount, manualCount)
+	}
+}
+
+func TestSettingsValidationAndRoutingModes(t *testing.T) {
+	directListener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer directListener.Close()
+	go func() {
+		for {
+			c, err := directListener.Accept()
+			if err != nil {
+				return
+			}
+			_, _ = io.WriteString(c, "D")
+			_ = c.Close()
+		}
+	}()
+
+	matchedIP := netip.MustParseAddr("192.0.2.50")
+	service, err := app.Open(filepath.Join(t.TempDir(), "config.json"), nil, func(context.Context, atrust.Settings, func(context.Context, atrust.Challenge) (atrust.Answer, error)) (app.Session, error) {
+		return gateway{
+			label: "T",
+			resources: []routing.Resource{
+				{AppID: "app1", AppName: "测试应用", First: matchedIP, Last: matchedIP, FirstPort: 443, LastPort: 443, Protocol: "tcp"},
+			},
+		}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+
+	// Validation checks
+	for _, bad := range []store.Settings{
+		{ListenAddress: "0.0.0.0", SOCKSPort: 1080, HealthCheckIntervalSeconds: 60, RoutingMode: store.RoutingModeSplit},
+		{ListenAddress: "127.0.0.1", SOCKSPort: 0, HealthCheckIntervalSeconds: 60, RoutingMode: store.RoutingModeSplit},
+		{ListenAddress: "127.0.0.1", SOCKSPort: 1080, HealthCheckIntervalSeconds: 5, RoutingMode: store.RoutingModeSplit},
+		{ListenAddress: "127.0.0.1", SOCKSPort: 1080, HealthCheckIntervalSeconds: 60, RoutingMode: "invalid"},
+	} {
+		if err := service.UpdateSettings(bad); err == nil {
+			t.Fatalf("expected validation error for %+v", bad)
+		}
+	}
+
+	if err := service.SaveProfile(store.Profile{ID: "A", Name: "A", Gateway: "vpn.example.org"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.Connect("A", ""); err != nil {
+		t.Fatal(err)
+	}
+	waitForOnline(t, service)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// 1) split mode: HTTP unmatched -> direct; SOCKS unmatched -> ErrUnmatched
+	if _, err := service.DialSOCKSContext(ctx, "tcp", directListener.Addr().String()); !errors.Is(err, routing.ErrUnmatched) {
+		t.Fatalf("split SOCKS unmatched = %v, want ErrUnmatched", err)
+	}
+	c, err := service.DialHTTPContext(ctx, "tcp", directListener.Addr().String())
+	if err != nil {
+		t.Fatalf("split HTTP unmatched failed: %v", err)
+	}
+	c.Close()
+
+	// 2) bypass_direct mode: both HTTP and SOCKS unmatched -> direct
+	if err := service.UpdateSettings(store.Settings{
+		ListenAddress:              "localhost",
+		SOCKSPort:                  1080,
+		SOCKSEnabled:               store.BoolPtr(true),
+		HealthCheckIntervalSeconds: 30,
+		RoutingMode:                store.RoutingModeBypassDirect,
+		AutoReconnect:              store.BoolPtr(true),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, fn := range []func(context.Context, string, string) (net.Conn, error){service.DialHTTPContext, service.DialSOCKSContext} {
+		conn, err := fn(ctx, "tcp", directListener.Addr().String())
+		if err != nil {
+			t.Fatalf("bypass_direct unmatched dial failed: %v", err)
+		}
+		var b [1]byte
+		_, _ = io.ReadFull(conn, b[:])
+		conn.Close()
+		if b[0] != 'D' {
+			t.Fatalf("expected direct reply D, got %q", b[:])
+		}
+	}
+
+	// 3) only_apps mode: both HTTP and SOCKS unmatched -> ErrUnmatched; matched -> tunnel
+	if err := service.UpdateSettings(store.Settings{
+		ListenAddress:              "127.0.0.1",
+		SOCKSPort:                  1080,
+		SOCKSEnabled:               store.BoolPtr(true),
+		HealthCheckIntervalSeconds: 30,
+		RoutingMode:                store.RoutingModeOnlyApps,
+		AutoReconnect:              store.BoolPtr(true),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.DialHTTPContext(ctx, "tcp", directListener.Addr().String()); !errors.Is(err, routing.ErrUnmatched) {
+		t.Fatalf("only_apps HTTP unmatched = %v, want ErrUnmatched", err)
+	}
+	if _, err := service.DialSOCKSContext(ctx, "tcp", directListener.Addr().String()); !errors.Is(err, routing.ErrUnmatched) {
+		t.Fatalf("only_apps SOCKS unmatched = %v, want ErrUnmatched", err)
+	}
+	tunConn, err := service.DialHTTPContext(ctx, "tcp", "192.0.2.50:443")
+	if err != nil {
+		t.Fatalf("only_apps matched dial failed: %v", err)
+	}
+	tunConn.Close()
+}
+
+func reserveFreePort(t *testing.T) int {
+	t.Helper()
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	ln.Close()
+	return port
+}
+
+func TestSOCKSManagerDynamicLifecycle(t *testing.T) {
+	service, err := app.Open(filepath.Join(t.TempDir(), "config.json"), nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+
+	mgr := app.NewSOCKSManager(service)
+	defer mgr.Close()
+
+	p1 := reserveFreePort(t)
+	s1 := store.Settings{
+		ListenAddress:              "127.0.0.1",
+		SOCKSPort:                  p1,
+		SOCKSEnabled:               store.BoolPtr(true),
+		HealthCheckIntervalSeconds: 60,
+		RoutingMode:                store.RoutingModeSplit,
+		AutoReconnect:              store.BoolPtr(true),
+	}
+	if err := mgr.Apply(s1); err != nil {
+		t.Fatal(err)
+	}
+	if !mgr.Enabled() || mgr.Address() == "" || mgr.Error() != "" {
+		t.Fatalf("unexpected SOCKSManager state: enabled=%t addr=%q err=%q", mgr.Enabled(), mgr.Address(), mgr.Error())
+	}
+	firstAddr := mgr.Address()
+	// Verify SOCKS5 dialer reaches the listener.
+	dialer, err := proxy.SOCKS5("tcp", firstAddr, nil, proxy.Direct)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dialer.(proxy.ContextDialer).DialContext(context.Background(), "tcp", "192.0.2.1:80"); err == nil {
+		t.Fatal("expected unmatched target to be rejected")
+	}
+
+	// Re-applying same target keeps listener running.
+	if err := mgr.Apply(s1); err != nil || mgr.Address() != firstAddr {
+		t.Fatalf("re-apply failed: err=%v addr=%q", err, mgr.Address())
+	}
+
+	// Switching to a new port restarts on new port.
+	p2 := reserveFreePort(t)
+	s2 := s1
+	s2.SOCKSPort = p2
+	if err := mgr.Apply(s2); err != nil {
+		t.Fatal(err)
+	}
+	if mgr.Address() == firstAddr || !strings.Contains(mgr.Address(), ":") {
+		t.Fatalf("expected updated address, got %q", mgr.Address())
+	}
+
+	// Port conflict reports error cleanly.
+	occupy, err := net.Listen("tcp4", mgr.Address())
+	if err == nil {
+		occupy.Close()
+		t.Fatal("expected port to be occupied by SOCKSManager")
+	}
+	blocker, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer blocker.Close()
+	conflictSettings := s1
+	conflictSettings.SOCKSPort = blocker.Addr().(*net.TCPAddr).Port
+	if err := mgr.Apply(conflictSettings); err == nil || mgr.Enabled() || mgr.Error() == "" {
+		t.Fatalf("expected bind error, got err=%v enabled=%t msg=%q", err, mgr.Enabled(), mgr.Error())
+	}
+
+	// Disabling stops cleanly.
+	disabled := s1
+	disabled.SOCKSEnabled = store.BoolPtr(false)
+	if err := mgr.Apply(disabled); err != nil {
+		t.Fatal(err)
+	}
+	if mgr.Enabled() || mgr.Address() != "" || mgr.Error() != "" {
+		t.Fatalf("expected disabled state, got enabled=%t addr=%q err=%q", mgr.Enabled(), mgr.Address(), mgr.Error())
+	}
+}
+
+func TestSetAllEnabled(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	service, err := app.Open(cfgPath, nil, func(context.Context, atrust.Settings, func(context.Context, atrust.Challenge) (atrust.Answer, error)) (app.Session, error) {
+		return gateway{
+			label: "A",
+			resources: []routing.Resource{
+				{AppID: "app1", AppName: "App 1", Domain: "one.test", FirstPort: 443, LastPort: 443, Protocol: "tcp"},
+				{AppID: "app1", AppName: "App 1", Domain: "one-alt.test", FirstPort: 443, LastPort: 443, Protocol: "tcp"},
+				{AppID: "app2", AppName: "App 2", Domain: "two.test", FirstPort: 443, LastPort: 443, Protocol: "tcp"},
+			},
+		}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+
+	if err := service.SaveProfile(store.Profile{ID: "p1", Name: "Campus", Gateway: "vpn.example.org"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.Connect("p1", ""); err != nil {
+		t.Fatal(err)
+	}
+	waitForOnline(t, service)
+
+	if err := service.SetAllEnabled("missing", false); err == nil {
+		t.Fatal("expected error for unknown profile")
+	}
+
+	if err := service.SetAllEnabled("p1", false); err != nil {
+		t.Fatal(err)
+	}
+	persisted, err := store.Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !persisted.Profiles[0].Disabled["app1"] || !persisted.Profiles[0].Disabled["app2"] {
+		t.Fatalf("expected both apps disabled on disk, got %+v", persisted.Profiles[0].Disabled)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	for _, addr := range []string{"one.test:443", "one-alt.test:443", "two.test:443"} {
+		if _, err := service.DialContext(ctx, "tcp", addr); !errors.Is(err, routing.ErrDisabled) {
+			t.Fatalf("DialContext(%s) = %v, want ErrDisabled", addr, err)
+		}
+	}
+
+	if err := service.SetAllEnabled("p1", true); err != nil {
+		t.Fatal(err)
+	}
+	persisted, err = store.Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(persisted.Profiles[0].Disabled) != 0 {
+		t.Fatalf("expected all apps enabled on disk, got %+v", persisted.Profiles[0].Disabled)
+	}
+	for _, addr := range []string{"one.test:443", "two.test:443"} {
+		c, err := service.DialContext(ctx, "tcp", addr)
+		if err != nil {
+			t.Fatalf("DialContext(%s) after re-enable failed: %v", addr, err)
+		}
+		c.Close()
+	}
+
+	logs := service.Logs().Entries()
+	var sawDisableLog, sawEnableLog bool
+	for _, entry := range logs {
+		if strings.Contains(entry.Message, "接入点「Campus」已全部停用 2 个应用") {
+			sawDisableLog = true
+		}
+		if strings.Contains(entry.Message, "接入点「Campus」已全部启用 2 个应用") {
+			sawEnableLog = true
+		}
+	}
+	if !sawDisableLog || !sawEnableLog {
+		t.Fatalf("expected summary logs for SetAllEnabled, got %+v", logs)
+	}
+}
+
+func TestConnectAllAndDisconnectAll(t *testing.T) {
+	secrets := newMemorySecrets()
+	var mu sync.Mutex
+	connectCalls := make(map[string]int)
+	challengeStarted := make(chan struct{}, 1)
+
+	service, err := app.Open(filepath.Join(t.TempDir(), "config.json"), secrets, func(ctx context.Context, settings atrust.Settings, ask func(context.Context, atrust.Challenge) (atrust.Answer, error)) (app.Session, error) {
+		mu.Lock()
+		connectCalls[settings.Username]++
+		mu.Unlock()
+		if settings.Username == "pending" {
+			select {
+			case challengeStarted <- struct{}{}:
+			default:
+			}
+			_, err := ask(ctx, atrust.Challenge{Kind: "code"})
+			return nil, err
+		}
+		return gateway{label: settings.Username}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+
+	if err := service.SaveProfileWithPassword(store.Profile{
+		ID: "p_saved", Name: "Saved", Gateway: "vpn.example.org", Method: "auth/psw", Username: "saved", Remember: true,
+	}, "pw1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.SaveProfile(store.Profile{
+		ID: "p_nosaved", Name: "NoSaved", Gateway: "vpn.example.org", Method: "auth/psw", Username: "nosaved",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.SaveProfile(store.Profile{
+		ID: "p_sms", Name: "SMS", Gateway: "vpn.example.org", Method: "auth/sms", Username: "sms",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.SaveProfile(store.Profile{
+		ID: "p_already", Name: "Already", Gateway: "vpn.example.org", Method: "auth/sms", Username: "already",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.Connect("p_already", ""); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.After(3 * time.Second)
+	for {
+		if service.State().Profiles[3].Status == app.Online {
+			break
+		}
+		select {
+		case <-service.Changes():
+		case <-deadline:
+			t.Fatal("p_already did not come online")
+		}
+	}
+
+	started := service.ConnectAll()
+	if started != 2 {
+		t.Fatalf("ConnectAll() started = %d, want 2", started)
+	}
+
+	deadline = time.After(3 * time.Second)
+	for {
+		state := service.State()
+		if state.Profiles[0].Status == app.Online && state.Profiles[2].Status == app.Online && state.Profiles[3].Status == app.Online {
+			break
+		}
+		select {
+		case <-service.Changes():
+		case <-deadline:
+			t.Fatalf("ConnectAll profiles did not come online: %+v", state.Profiles)
+		}
+	}
+	if service.State().Profiles[1].Status != app.Offline {
+		t.Fatalf("p_nosaved should remain Offline, got %v", service.State().Profiles[1].Status)
+	}
+	mu.Lock()
+	alreadyCount := connectCalls["already"]
+	nosavedCount := connectCalls["nosaved"]
+	mu.Unlock()
+	if alreadyCount != 1 || nosavedCount != 0 {
+		t.Fatalf("unexpected connect counts: already=%d nosaved=%d", alreadyCount, nosavedCount)
+	}
+
+	// Add a profile stuck in Connecting (waiting on challenge) and verify DisconnectAll(false) stops both Online and Connecting.
+	if err := service.SaveProfile(store.Profile{
+		ID: "p_pending", Name: "Pending", Gateway: "vpn.example.org", Method: "auth/sms", Username: "pending",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.Connect("p_pending", ""); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-challengeStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("pending profile did not enter challenge")
+	}
+
+	if err := service.DisconnectAll(false); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range service.State().Profiles {
+		if p.Status != app.Offline || p.Pending != nil {
+			t.Fatalf("expected profile %s offline with no pending prompt, got %+v", p.ID, p)
+		}
+	}
+	if !service.HasSavedPassword("p_saved") {
+		t.Fatal("DisconnectAll(false) should keep saved password")
+	}
+
+	// Save another offline profile with a password; DisconnectAll(true) should only forget connected/connecting profiles.
+	if err := service.SaveProfileWithPassword(store.Profile{
+		ID: "p_offline_saved", Name: "OfflineSaved", Gateway: "vpn.example.org", Method: "auth/psw", Username: "offsaved", Remember: true,
+	}, "pw2"); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.Connect("p_saved", ""); err != nil {
+		t.Fatal(err)
+	}
+	deadline = time.After(3 * time.Second)
+	for {
+		if service.State().Profiles[0].Status == app.Online {
+			break
+		}
+		select {
+		case <-service.Changes():
+		case <-deadline:
+			t.Fatal("p_saved did not come online")
+		}
+	}
+	if err := service.DisconnectAll(true); err != nil {
+		t.Fatal(err)
+	}
+	if service.HasSavedPassword("p_saved") {
+		t.Fatal("DisconnectAll(true) should forget p_saved credentials")
+	}
+	if !service.HasSavedPassword("p_offline_saved") {
+		t.Fatal("DisconnectAll(true) should not forget already-offline profile credentials")
+	}
+}

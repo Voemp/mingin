@@ -1,10 +1,10 @@
-# Mingin 开发文档
+# nelan 开发文档
 
 ## 1. 具体需求项
 
 ### 首版范围
 
-Mingin 是一个通用 aTrust 客户端。用户添加自己的网关和账号，在一个窗口里同时连接多个接入点。每个接入点单独管理登录、会话和应用开关。用户可以直接使用系统代理或 TUN，也可以把同一个本地 SOCKS5 地址交给 mihomo。
+nelan 是一个通用 aTrust 客户端。用户添加自己的网关和账号，在一个窗口里同时连接多个接入点。每个接入点单独管理登录、会话和应用开关。用户可以直接使用系统代理或 TUN，也可以把同一个本地 SOCKS5 地址交给 mihomo。
 
 首版面向 Windows 和 macOS，两端均交付系统代理和 TUN。首版登录验收范围限定为上游已有的密码、验证码、CAS 和 HTTPS OAuth2。
 
@@ -20,7 +20,7 @@ Mingin 是一个通用 aTrust 客户端。用户添加自己的网关和账号�
 
 | 入口 | 用户操作与可见行为 |
 | --- | --- |
-| 统一 SOCKS5 | 默认监听 `127.0.0.1:1080`，界面提供可复制的地址。mihomo 将选中的域名或 IP 流量交给该地址，Mingin 再选择接入点。未匹配或已停用的目标返回代理错误。系统代理与 TUN 均可关闭，SOCKS5 仍可使用。 |
+| 统一 SOCKS5 | 默认监听 `127.0.0.1:1080`，界面提供可复制的地址。mihomo 将选中的域名或 IP 流量交给该地址，nelan 再选择接入点。未匹配或已停用的目标返回代理错误。系统代理与 TUN 均可关闭，SOCKS5 仍可使用。 |
 | 系统代理 | 用户打开后，支持系统代理的程序通过本地 HTTP 代理发送请求，HTTPS 使用 `CONNECT`。内网目标按已启用的应用分流，普通流量按原有代理设置处理或直连，具体取决于平台对原设置的支持。开启失败时恢复原设置。 |
 | TUN | 用户授权后，系统将对应应用的目标 IP 流量送入 TUN。客户端按目标 IP、端口和协议选择接入点，普通网络仍随系统原有路由。内网域名通过对应接入点解析。关闭后恢复客户端改动的路由和 DNS。 |
 
@@ -34,7 +34,7 @@ Mingin 是一个通用 aTrust 客户端。用户添加自己的网关和账号�
 1. 同时连接 A 和 B。分别访问两个接入点的测试资源，由测试服务返回标识确认实际归属。主动断开 A 后，B 的会话与访问继续工作。
 2. 在 SOCKS5、系统代理和 TUN 下分别关闭 A 的一个应用。验证该应用独享的目标停止经 A 访问，测试同一接入点的共享资源和 B 的资源仍可访问。重连 A 后开关状态保持。
 3. 让 A 和 B 发布相同的 IP、端口和协议。验证界面提示用户选择接入点，选择前暂停该目标的转发，其它目标仍可访问。选择 B 后确认请求经 B 转发，断开 B 后验证该目标返回 B 离线的错误。
-4. 使用 mihomo 把内网域名和 IP 发给统一 SOCKS5。验证私有域名解析和接入点选择正确，外部域名仍按 mihomo 的其它规则处理。应用关闭后使用旧规则的请求仍受 Mingin 当前开关约束。
+4. 使用 mihomo 把内网域名和 IP 发给统一 SOCKS5。验证私有域名解析和接入点选择正确，外部域名仍按 mihomo 的其它规则处理。应用关闭后使用旧规则的请求仍受 nelan 当前开关约束。
 5. 在 Windows 和 macOS 上分别验证系统代理与 TUN，覆盖权限拒绝、模式切换、正常退出和进程异常退出。检查路由、DNS、系统代理实际值与启动前状态，测试原有代理或默认网络仍可用。恢复逻辑同时保留用户或其它软件在运行期间改写的设置。
 
 ## 2. 技术栈和架构
@@ -43,7 +43,7 @@ Mingin 是一个通用 aTrust 客户端。用户添加自己的网关和账号�
 
 - 使用 Go 和 `github.com/egoist/mygo`。窗口通过 `ui.View` 构建，组件和样式使用 `ui` 与 `style`。当前 `go.mod` 固定 `v1.0.0-beta.10`。截至 2026-12-11，GitHub 标签查询和 Go 模块镜像均未找到 `v1.0.0`。草案以 beta.10 的源码为 API 基线，正式版可取得后固定到 `v1.0.0` 并复测。 [当前 go.mod](go.mod) · [beta.10 原生 UI 源码说明](https://github.com/egoist/mygo/blob/v1.0.0-beta.10/ui/doc.go)
 - 协议层直接集成 `github.com/mythologyli/zju-connect` 的公开 Go 包。调研基线是本地检出的 `8576e7a16076c4175d6dbe276573a353cf7260be`。先验证该提交能由 Go 模块系统解析并编译，再固定可重建的版本。检查上游 `go.mod` 里的 `inet.af/netaddr` 替换，因为依赖模块的 `replace` 不会传递到主模块。分发计划计入上游 AGPL-3.0 的许可证与对应源码义务。 [上游客户端接口](https://github.com/Mythologyli/zju-connect/blob/8576e7a16076c4175d6dbe276573a353cf7260be/client/client.go)
-- 使用 `atrust.Client.SetupContext`、`Close`、`authchallenge.Handler` 和资源接口。上游的 `IPResources` 和 `DomainResources` 带 `AppID`，足以按 ID 建立应用开关。应用名称等元数据以及 `auth/qywechat` 需要额外上游支持。aTrustHub 使用本地替换的 zju-connect 提供 `Apps()`、企业微信登录及多 TUN helper。Mingin 的依赖以官方上游为准，公开接口缺口优先提交上游。 [认证类型](https://github.com/Mythologyli/zju-connect/blob/8576e7a16076c4175d6dbe276573a353cf7260be/client/atrust/auth/login_method.go) · [aTrustHub 补丁说明](https://github.com/weigram/aTrustHub/blob/main/third_party/zju-connect/PATCH.md)
+- 使用 `atrust.Client.SetupContext`、`Close`、`authchallenge.Handler` 和资源接口。上游的 `IPResources` 和 `DomainResources` 带 `AppID`，足以按 ID 建立应用开关。应用名称等元数据以及 `auth/qywechat` 需要额外上游支持。aTrustHub 使用本地替换的 zju-connect 提供 `Apps()`、企业微信登录及多 TUN helper。nelan 的依赖以官方上游为准，公开接口缺口优先提交上游。 [认证类型](https://github.com/Mythologyli/zju-connect/blob/8576e7a16076c4175d6dbe276573a353cf7260be/client/atrust/auth/login_method.go) · [aTrustHub 补丁说明](https://github.com/weigram/aTrustHub/blob/main/third_party/zju-connect/PATCH.md)
 
 ### 数据归属与并发
 
@@ -84,7 +84,7 @@ flowchart LR
 - TUN 优先验证单个系统接口加统一分流。系统路由负责送入目标 IP 段，TUN 数据面负责按端口和协议分派连接。控制面保留网关连接和上游 DNS 的正常出站路径，避免回环。内网域名先验证按域解析。解析结果重叠且确需区分时，再验证域名到合成地址的隔离映射。
 - TUN 数据面用 `sing-tun` 创建设备，用 gVisor 处理 IPv4 TCP。启用时从在线会话和应用开关生成 IPv4 路由，Windows 通过 IP Helper 写入，macOS 通过系统路由工具写入。启动前已有的同前缀路由保留，各模式的拨号继续使用同一路由快照。系统路由按启用时的网段安装，接入点或应用变更后需重新启用 TUN。DNS 接管和界面提权仍待接入。
 - 平台层在每次写入前记录待安装路由。安装失败时回滚，停用时先移除路由再释放 TUN 接口，异常退出后在下次启动重试清理。内存设备和替身路由表测试覆盖转发、回滚与恢复，Windows 和 macOS 的实际系统行为仍待验收。
-- Windows 和 macOS 分别实现权限请求、接口创建和原设置恢复。需要提权时，由平台组件持有最小权限，UI 进程以普通权限运行。更改前记录当前设置与本次写入值。正常关闭由持有方恢复，进程异常时由平台组件或下次启动接手恢复。恢复前比较当前值与本次写入值，只恢复仍由 Mingin 持有的改动。
+- Windows 和 macOS 分别实现权限请求、接口创建和原设置恢复。需要提权时，由平台组件持有最小权限，UI 进程以普通权限运行。更改前记录当前设置与本次写入值。正常关闭由持有方恢复，进程异常时由平台组件或下次启动接手恢复。恢复前比较当前值与本次写入值，只恢复仍由 nelan 持有的改动。
 
 ### MyGo UI 与原生模块约束
 

@@ -6,7 +6,7 @@ import (
 	"sync"
 	"time"
 
-	"mingin/internal/network"
+	"nelan/internal/network"
 )
 
 type SystemProxy interface {
@@ -22,11 +22,19 @@ type ProxyMode struct {
 	dial     network.Dial
 	peer     Mode
 	listener *network.HTTPProxy
+	logs     *LogStore
 	closed   bool
 }
 
 func NewProxyMode(settings SystemProxy, dial network.Dial) *ProxyMode {
 	return &ProxyMode{settings: settings, dial: dial}
+}
+
+// WithLogger attaches an optional LogStore to record proxy mode lifecycle events.
+func (m *ProxyMode) WithLogger(logs *LogStore) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.logs = logs
 }
 
 func (m *ProxyMode) Set(ctx context.Context, enabled bool) error {
@@ -50,6 +58,7 @@ func (m *ProxyMode) Set(ctx context.Context, enabled bool) error {
 	}
 	listener, err := network.ListenHTTPProxy(m.dial)
 	if err != nil {
+		m.logs.Addf(LogError, "启用系统代理失败：%v", err)
 		return err
 	}
 	m.listener = listener
@@ -57,8 +66,10 @@ func (m *ProxyMode) Set(ctx context.Context, enabled bool) error {
 		// Keep the listener available if rollback cannot yet restore the setting.
 		rollback, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		defer cancel()
+		m.logs.Addf(LogError, "写入系统代理设置失败：%v", err)
 		return errors.Join(err, m.disable(rollback))
 	}
+	m.logs.Addf(LogInfo, "系统代理已启用：%s", listener.Address())
 	return nil
 }
 
@@ -80,9 +91,15 @@ func (m *ProxyMode) disable(ctx context.Context) error {
 		return nil
 	}
 	if err := m.settings.Disable(ctx); err != nil {
+		m.logs.Addf(LogError, "还原系统代理失败：%v", err)
 		return err
 	}
 	err := m.listener.Close()
 	m.listener = nil
+	if err != nil {
+		m.logs.Addf(LogWarn, "关闭系统代理监听时出现错误：%v", err)
+	} else {
+		m.logs.Add(LogInfo, "系统代理已关闭")
+	}
 	return err
 }

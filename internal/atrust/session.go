@@ -19,8 +19,8 @@ import (
 	"github.com/mythologyli/zju-connect/resolve"
 	"github.com/mythologyli/zju-connect/underlay"
 
-	"mingin/internal/routing"
-	"mingin/internal/tun"
+	"nelan/internal/routing"
+	"nelan/internal/tun"
 )
 
 type Settings struct {
@@ -31,8 +31,8 @@ type Settings struct {
 }
 
 type Challenge struct {
-	Kind, Message, URL string
-	Image              []byte
+	Kind, CodeKind, Message, URL string
+	Image                        []byte
 }
 
 type Answer struct {
@@ -60,20 +60,11 @@ func Connect(ctx context.Context, settings Settings, ask func(context.Context, C
 	if err != nil || !isHTTPS(gateway) || gateway.Hostname() == "" {
 		return nil, errors.New("网关地址无效")
 	}
-	port := 443
-	if value := gateway.Port(); value != "" {
-		port, err = strconv.Atoi(value)
-		if err != nil || port < 1 || port > 65535 {
-			return nil, errors.New("网关端口无效")
-		}
+	port, err := parseGatewayPort(gateway)
+	if err != nil {
+		return nil, err
 	}
-	// SetupContext builds the gateway authority from a host and port.
-	if ip, err := netip.ParseAddr(gateway.Hostname()); err == nil && ip.Is6() {
-		return nil, errors.New("此版本请使用网关域名或 IPv4 地址")
-	}
-	switch settings.Method {
-	case "auth/psw", "auth/smsCheckCode", "auth/cas", "auth/httpsOauth2":
-	default:
+	if !isSupportedMethod(settings.Method) {
 		return nil, errors.New("此接入点配置的认证方式不受支持")
 	}
 	var method auth.LoginMethod
@@ -143,6 +134,9 @@ func Connect(ctx context.Context, settings Settings, ask func(context.Context, C
 		_ = s.Close()
 		return nil, errors.New("无法读取网关会话数据")
 	}
+	if names := fetchAppNames(ctx, gateway.Host, transport.DialContext, c.SID, s.health.data); len(names) > 0 {
+		applyAppNames(s.resources, names)
+	}
 	if settings.Save != nil {
 		if err := settings.Save(data); err != nil {
 			_ = s.Close()
@@ -156,6 +150,43 @@ func isHTTPS(address *url.URL) bool {
 	return address != nil && address.Scheme == "https" && address.Host != "" && address.User == nil && address.Opaque == ""
 }
 
+func parseGatewayPort(gateway *url.URL) (int, error) {
+	port := 443
+	if value := gateway.Port(); value != "" {
+		var err error
+		port, err = strconv.Atoi(value)
+		if err != nil || port < 1 || port > 65535 {
+			return 0, errors.New("网关端口无效")
+		}
+	}
+	// SetupContext builds the gateway authority from a host and port.
+	if ip, err := netip.ParseAddr(gateway.Hostname()); err == nil && ip.Is6() {
+		return 0, errors.New("此版本请使用网关域名或 IPv4 地址")
+	}
+	return port, nil
+}
+
+func codeChallengeMessage(c authchallenge.CodeChallenge) string {
+	switch c.Kind {
+	case authchallenge.CodeSMS:
+		return "请输入网关发送的短信验证码。"
+	case authchallenge.CodeTOTP:
+		return "请输入网关要求的动态口令（TOTP 验证码）。"
+	case authchallenge.CodeRadius:
+		return "请输入网关要求的动态令牌验证码（RADIUS）。"
+	case authchallenge.CodeDevice:
+		if msg := strings.TrimSpace(c.Message); msg != "" {
+			return "受信任设备数量已达上限，请输入要解绑的设备序号（多个用英文逗号分隔）：\n" + msg
+		}
+		return "受信任设备数量已达上限，请输入要解绑的设备序号。"
+	default:
+		if msg := strings.TrimSpace(c.Message); msg != "" {
+			return msg
+		}
+		return "输入网关要求的动态验证码。"
+	}
+}
+
 func challengeHandler(ctx context.Context, gateway *url.URL, ask func(context.Context, Challenge) (Answer, error)) authchallenge.Handler {
 	prompt := func(challenge Challenge) (Answer, error) {
 		if ask == nil {
@@ -165,11 +196,19 @@ func challengeHandler(ctx context.Context, gateway *url.URL, ask func(context.Co
 	}
 	return authchallenge.HandlerFuncs{
 		Code: func(c authchallenge.CodeChallenge) (authchallenge.CodeResponse, error) {
-			answer, err := prompt(Challenge{Kind: "code", Message: "输入网关要求的动态验证码。"})
+			answer, err := prompt(Challenge{
+				Kind:     "code",
+				CodeKind: string(c.Kind),
+				Message:  codeChallengeMessage(c),
+			})
 			return authchallenge.CodeResponse{Code: answer.Text}, err
 		},
 		TextCaptcha: func(c authchallenge.TextCaptchaChallenge) (authchallenge.TextCaptchaResponse, error) {
-			answer, err := prompt(Challenge{Kind: "text-captcha", Image: c.Image})
+			answer, err := prompt(Challenge{
+				Kind:    "text-captcha",
+				Message: "请输入图片中的验证码。",
+				Image:   c.Image,
+			})
 			return authchallenge.TextCaptchaResponse{Code: answer.Text}, err
 		},
 		ClickCaptcha: func(c authchallenge.ClickCaptchaChallenge) (authchallenge.ClickCaptchaResponse, error) {
@@ -251,6 +290,77 @@ func readResources(c *atrust.Client) []resource {
 
 func validRule(appID string, first, last int) bool {
 	return appID != "" && first >= 0 && last >= first && last <= 65535
+}
+
+func fetchAppNames(ctx context.Context, gateway string, dial client.DialContextFunc, sid string, data auth.ClientAuthData) map[string]string {
+	reqCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	sess := auth.NewSessionContext(reqCtx, gateway, nil, func(_ context.Context, network, address string) (net.Conn, error) {
+		conn, err := dial(reqCtx, network, address)
+		if err == nil {
+			context.AfterFunc(reqCtx, func() { _ = conn.Close() })
+		}
+		return conn, err
+	})
+	sess.Restore(data.DeviceID, sid, data.Cookies)
+	if _, err := sess.Refresh(reqCtx); err != nil {
+		return nil
+	}
+	raw, err := sess.ClientResource()
+	if err != nil {
+		return nil
+	}
+	return parseAppNames(raw)
+}
+
+func parseAppNames(raw []byte) map[string]string {
+	var payload struct {
+		Data struct {
+			AppList struct {
+				Data struct {
+					AppInfo []struct {
+						Apps []struct {
+							ID          string `json:"id"`
+							Name        string `json:"name"`
+							AppName     string `json:"appName"`
+							Title       string `json:"title"`
+							DisplayName string `json:"displayName"`
+						} `json:"apps"`
+					} `json:"appInfo"`
+				} `json:"data"`
+			} `json:"appList"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return nil
+	}
+	names := make(map[string]string)
+	for _, info := range payload.Data.AppList.Data.AppInfo {
+		for _, item := range info.Apps {
+			id := strings.TrimSpace(item.ID)
+			if id == "" {
+				continue
+			}
+			for _, candidate := range []string{item.Name, item.AppName, item.Title, item.DisplayName} {
+				if candidate = strings.TrimSpace(candidate); candidate != "" {
+					names[id] = candidate
+					break
+				}
+			}
+		}
+	}
+	return names
+}
+
+func applyAppNames(resources []resource, names map[string]string) {
+	if len(names) == 0 {
+		return
+	}
+	for i := range resources {
+		if name := names[resources[i].AppID]; name != "" {
+			resources[i].AppName = name
+		}
+	}
 }
 
 func (s *Session) Resources() []routing.Resource {

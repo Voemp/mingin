@@ -11,11 +11,11 @@ import (
 	"testing"
 	"time"
 
-	"mingin/internal/app"
-	"mingin/internal/atrust"
-	"mingin/internal/routing"
-	"mingin/internal/store"
-	"mingin/internal/tun"
+	"nelan/internal/app"
+	"nelan/internal/atrust"
+	"nelan/internal/routing"
+	"nelan/internal/store"
+	"nelan/internal/tun"
 )
 
 var (
@@ -59,7 +59,7 @@ func TestTunModeUsesServiceRoutesAndDialer(t *testing.T) {
 	}
 	var gotRoutes []netip.Prefix
 	var gotDial tun.Dial
-	device := &fakeTunnel{name: "Mingin"}
+	device := &fakeTunnel{name: "nelan"}
 	mode := app.NewTunMode(service.IPv4Routes, service.DialContext, func(_ context.Context, routes []netip.Prefix, dial tun.Dial) (app.TunDevice, error) {
 		gotRoutes, gotDial = slices.Clone(routes), dial
 		return device, nil
@@ -69,7 +69,7 @@ func TestTunModeUsesServiceRoutesAndDialer(t *testing.T) {
 	if err := mode.Set(ctx, true); err != nil {
 		t.Fatal(err)
 	}
-	if !mode.Active() || mode.InterfaceName() != "Mingin" {
+	if !mode.Active() || mode.InterfaceName() != "nelan" {
 		t.Fatalf("TUN 未处于活动状态，接口 %q", mode.InterfaceName())
 	}
 	want := []netip.Prefix{netip.MustParsePrefix("192.0.2.5/32")}
@@ -120,7 +120,7 @@ func TestTunModeNeedsEnabledRoutes(t *testing.T) {
 func TestTunModeIsExclusiveWithSystemProxy(t *testing.T) {
 	routes := func() []netip.Prefix { return []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")} }
 	peer := app.NewProxyMode(&fakeSystemProxy{}, nil)
-	device := &fakeTunnel{name: "Mingin"}
+	device := &fakeTunnel{name: "nelan"}
 	started := 0
 	mode := app.NewTunMode(routes, nil, func(context.Context, []netip.Prefix, tun.Dial) (app.TunDevice, error) {
 		started++
@@ -176,7 +176,7 @@ func TestTunModeReportsStartFailure(t *testing.T) {
 
 func TestTunModeCloseStopsTunnel(t *testing.T) {
 	routes := func() []netip.Prefix { return []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")} }
-	device := &fakeTunnel{name: "Mingin"}
+	device := &fakeTunnel{name: "nelan"}
 	mode := app.NewTunMode(routes, nil, func(context.Context, []netip.Prefix, tun.Dial) (app.TunDevice, error) {
 		return device, nil
 	})
@@ -242,7 +242,7 @@ func (r *fakeRouteManager) Remove(ctx context.Context) error {
 func TestTunRouteCleanupCanBeRetried(t *testing.T) {
 	prefixes := []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")}
 	for _, installFails := range []bool{false, true} {
-		device := &fakeTunnel{name: "Mingin0"}
+		device := &fakeTunnel{name: "nelan0"}
 		mode := app.NewTunMode(func() []netip.Prefix { return prefixes }, nil,
 			func(context.Context, []netip.Prefix, tun.Dial) (app.TunDevice, error) { return device, nil })
 		blocked := errors.New("无法移除路由")

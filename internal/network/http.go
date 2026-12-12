@@ -90,7 +90,9 @@ func forwardHTTP(w http.ResponseWriter, r *http.Request, transport *http.Transpo
 		w.Header()[key] = values
 	}
 	w.WriteHeader(response.StatusCode)
-	_, _ = io.Copy(w, response.Body)
+	bufp := relayBufPool.Get().(*[]byte)
+	_, _ = io.CopyBuffer(w, response.Body, *bufp)
+	relayBufPool.Put(bufp)
 }
 
 func removeHopHeaders(headers http.Header) {

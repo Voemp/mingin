@@ -5,15 +5,19 @@ import (
 	"errors"
 	"net"
 	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
-	"mingin/internal/atrust"
-	"mingin/internal/routing"
-	"mingin/internal/store"
+	"nelan/internal/atrust"
+	"nelan/internal/routing"
+	"nelan/internal/store"
 )
 
 type healthTestSession struct {
-	closed bool
+	closed    bool
+	checkFunc func(context.Context) error
 }
 
 func (*healthTestSession) Resources() []routing.Resource { return nil }
@@ -21,6 +25,12 @@ func (*healthTestSession) DialContext(context.Context, string, string) (net.Conn
 	return nil, errors.New("test connection")
 }
 func (s *healthTestSession) Close() error { s.closed = true; return nil }
+func (s *healthTestSession) CheckSession(ctx context.Context) error {
+	if s.checkFunc != nil {
+		return s.checkFunc(ctx)
+	}
+	return nil
+}
 
 func TestRotateSessionKeepsOtherGatewayConnected(t *testing.T) {
 	old, refreshed, other := &healthTestSession{}, &healthTestSession{}, &healthTestSession{}
@@ -53,5 +63,231 @@ func TestRotateSessionKeepsOtherGatewayConnected(t *testing.T) {
 	}
 	if service.connections["a"].session != refreshed {
 		t.Fatal("未换成续期后的会话")
+	}
+}
+
+func TestAutoReconnectDisabledMarksOfflineAndNotifies(t *testing.T) {
+	old := &healthTestSession{}
+	service, err := Open(filepath.Join(t.TempDir(), "profiles.json"), nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+
+	settings := service.Settings()
+	settings.AutoReconnect = store.BoolPtr(false)
+	if err := service.UpdateSettings(settings); err != nil {
+		t.Fatal(err)
+	}
+
+	events := make(chan NotifyEvent, 2)
+	service.SetNotifier(func(ev NotifyEvent) { events <- ev })
+
+	profile := store.Profile{ID: "a", Name: "Campus", Gateway: "https://a.test"}
+	if err := service.SaveProfile(profile); err != nil {
+		t.Fatal(err)
+	}
+	_, cancel := context.WithCancel(context.Background())
+	current := &connection{status: Online, session: old, cancel: cancel, resume: []byte("r")}
+	service.connections["a"] = current
+
+	service.replaceSession(profile, current, false)
+
+	state := service.State()
+	if state.Profiles[0].Status != Offline || !strings.Contains(state.Profiles[0].Problem, "自动重连已关闭") || !old.closed {
+		t.Fatalf("unexpected state: %+v", state.Profiles[0])
+	}
+	select {
+	case ev := <-events:
+		if ev.ProfileID != "a" || ev.NeedsAuth {
+			t.Fatalf("unexpected notify event: %+v", ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected disconnect notification")
+	}
+}
+
+func TestRotatedSessionFallbackToFullReloginWithSavedPassword(t *testing.T) {
+	old, relogged := &healthTestSession{}, &healthTestSession{}
+	var calls atomic.Int32
+	connector := func(_ context.Context, settings atrust.Settings, _ func(context.Context, atrust.Challenge) (atrust.Answer, error)) (Session, error) {
+		n := calls.Add(1)
+		if n == 1 {
+			if !settings.ResumeOnly {
+				t.Fatalf("first call expected ResumeOnly")
+			}
+			return nil, errors.New("resume rejected")
+		}
+		if settings.ResumeOnly || settings.Password != "saved-pw" {
+			t.Fatalf("fallback expected full relogin with saved-pw, got %+v", settings)
+		}
+		return relogged, nil
+	}
+	service, err := Open(filepath.Join(t.TempDir(), "profiles.json"), nil, connector)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+
+	profile := store.Profile{ID: "a", Name: "Campus", Gateway: "https://a.test", Method: "auth/psw", Username: "u"}
+	if err := service.SaveProfileWithPassword(profile, "saved-pw"); err != nil {
+		t.Fatal(err)
+	}
+	_, cancel := context.WithCancel(context.Background())
+	current := &connection{status: Online, session: old, cancel: cancel, resume: []byte("old-resume"), passphrase: "saved-pw"}
+	service.connections["a"] = current
+
+	service.replaceSession(profile, current, true)
+
+	state := service.State()
+	if state.Profiles[0].Status != Online || service.connections["a"].session != relogged {
+		t.Fatalf("expected fallback relogin to succeed, state=%+v", state.Profiles[0])
+	}
+}
+
+func TestAutoReconnectChallengeNotifiesAndKeepsPromptPending(t *testing.T) {
+	old, relogged := &healthTestSession{}, &healthTestSession{}
+	connector := func(ctx context.Context, settings atrust.Settings, ask func(context.Context, atrust.Challenge) (atrust.Answer, error)) (Session, error) {
+		ans, err := ask(ctx, atrust.Challenge{Kind: "code", CodeKind: "sms", Message: "请输入短信验证码"})
+		if err != nil || ans.Text != "654321" {
+			return nil, errors.New("bad code")
+		}
+		return relogged, nil
+	}
+	service, err := Open(filepath.Join(t.TempDir(), "profiles.json"), nil, connector)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+
+	events := make(chan NotifyEvent, 2)
+	service.SetNotifier(func(ev NotifyEvent) { events <- ev })
+
+	profile := store.Profile{ID: "a", Name: "Campus", Gateway: "https://a.test", Method: "auth/smsCheckCode", Phone: "13800000000"}
+	if err := service.SaveProfile(profile); err != nil {
+		t.Fatal(err)
+	}
+	_, cancel := context.WithCancel(context.Background())
+	current := &connection{status: Online, session: old, cancel: cancel}
+	service.connections["a"] = current
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		service.replaceSession(profile, current, false)
+	}()
+
+	select {
+	case ev := <-events:
+		if !ev.NeedsAuth || ev.Title != "nelan 需要重新验证" {
+			t.Fatalf("unexpected auth notify event: %+v", ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected NeedsAuth notification")
+	}
+
+	var promptID uint64
+	deadline := time.After(2 * time.Second)
+	for promptID == 0 {
+		state := service.State()
+		if p := state.Profiles[0].Pending; p != nil {
+			promptID = p.ID
+			break
+		}
+		select {
+		case <-service.Changes():
+		case <-deadline:
+			t.Fatal("expected pending prompt")
+		}
+	}
+	service.Answer("a", promptID, atrust.Answer{Text: "654321"})
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("replaceSession did not complete after answering challenge")
+	}
+	if service.State().Profiles[0].Status != Online {
+		t.Fatalf("expected Online after answering challenge, got %+v", service.State().Profiles[0])
+	}
+}
+
+func TestAutoReconnectMissingPasswordNotifiesNeedsAuth(t *testing.T) {
+	old := &healthTestSession{}
+	service, err := Open(filepath.Join(t.TempDir(), "profiles.json"), nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+
+	events := make(chan NotifyEvent, 2)
+	service.SetNotifier(func(ev NotifyEvent) { events <- ev })
+
+	profile := store.Profile{ID: "a", Name: "Work", Gateway: "https://a.test", Method: "auth/psw", Username: "u"}
+	if err := service.SaveProfile(profile); err != nil {
+		t.Fatal(err)
+	}
+	_, cancel := context.WithCancel(context.Background())
+	current := &connection{status: Online, session: old, cancel: cancel}
+	service.connections["a"] = current
+
+	service.replaceSession(profile, current, false)
+
+	if service.State().Profiles[0].Status != Offline {
+		t.Fatalf("expected Offline, got %+v", service.State().Profiles[0])
+	}
+	select {
+	case ev := <-events:
+		if !ev.NeedsAuth || !strings.Contains(ev.Body, "需要手动重新登录") {
+			t.Fatalf("unexpected notify event: %+v", ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected NeedsAuth failure notification")
+	}
+}
+
+func TestMonitorSessionRespondsToSettingsIntervalWake(t *testing.T) {
+	checked := make(chan struct{}, 2)
+	sess := &healthTestSession{
+		checkFunc: func(context.Context) error {
+			select {
+			case checked <- struct{}{}:
+			default:
+			}
+			return atrust.ErrSessionExpired
+		},
+	}
+	service, err := Open(filepath.Join(t.TempDir(), "profiles.json"), nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+
+	// Start monitor with long default interval (60s), then verify wake channel reacts cleanly.
+	profile := store.Profile{ID: "a", Name: "WakeTest", Gateway: "https://a.test", Method: "auth/psw"}
+	if err := service.SaveProfile(profile); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	current := &connection{status: Online, session: sess, cancel: cancel}
+	service.connections["a"] = current
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		service.monitorSession(ctx, profile, current, sess)
+	}()
+
+	settings := service.Settings()
+	settings.HealthCheckIntervalSeconds = 15
+	if err := service.UpdateSettings(settings); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("monitorSession did not exit on cancel")
 	}
 }

@@ -6,22 +6,28 @@ import (
 	"maps"
 	"net"
 	"slices"
+	"sync/atomic"
 
-	"mingin/internal/atrust"
-	"mingin/internal/routing"
-	"mingin/internal/store"
+	"nelan/internal/atrust"
+	"nelan/internal/routing"
+	"nelan/internal/store"
 )
 
 func (s *Service) Connect(id, passphrase string) error {
+	_, err := s.connectWithStatus(id, passphrase)
+	return err
+}
+
+func (s *Service) connectWithStatus(id, passphrase string) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	index := s.profileIndex(id)
 	if s.closed || index < 0 {
-		return errors.New("接入点已删除或客户端已关闭")
+		return false, errors.New("接入点已删除或客户端已关闭")
 	}
 	previous := s.connections[id]
 	if previous != nil && previous.status != Offline {
-		return nil
+		return false, nil
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	current := &connection{cancel: cancel, status: Connecting, passphrase: passphrase}
@@ -38,16 +44,57 @@ func (s *Service) Connect(id, passphrase string) error {
 	s.connections[id] = current
 	s.rebuildLocked()
 	profile := s.config.Profiles[index]
+	s.logs.Addf(LogInfo, "接入点「%s」开始登录（%s）", profile.Name, profile.Method)
 	s.workers.Go(func() { s.login(ctx, profile, current, passphrase != "", false) })
-	return nil
+	return true, nil
+}
+
+func (s *Service) ConnectAll() int {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return 0
+	}
+	var targets []store.Profile
+	for _, profile := range s.config.Profiles {
+		if current := s.connections[profile.ID]; current != nil && current.status != Offline {
+			continue
+		}
+		targets = append(targets, profile)
+	}
+	s.mu.Unlock()
+
+	started := 0
+	for _, profile := range targets {
+		method := profile.Method
+		if method == "" {
+			method = "auth/psw"
+		}
+		if method == "auth/psw" && !s.HasSavedPassword(profile.ID) {
+			continue
+		}
+		ok, err := s.connectWithStatus(profile.ID, "")
+		if err != nil {
+			s.logs.Addf(LogWarn, "接入点「%s」批量连接失败：%v", profile.Name, err)
+			continue
+		}
+		if ok {
+			started++
+		}
+	}
+	return started
 }
 
 func (s *Service) login(ctx context.Context, profile store.Profile, current *connection, fresh, renewing bool) {
+	_, _ = s.attemptLogin(ctx, profile, current, fresh, renewing, false)
+}
+
+func (s *Service) attemptLogin(ctx context.Context, profile store.Profile, current *connection, fresh, renewing, autoReconnect bool) (bool, bool) {
 	// A profile's immutable login settings are captured before starting this worker.
 	s.mu.Lock()
 	if s.connections[profile.ID] != current {
 		s.mu.Unlock()
-		return
+		return false, false
 	}
 	passphrase, resume := current.passphrase, current.resume
 	if profile.Remember && s.secrets != nil && !renewing {
@@ -80,9 +127,21 @@ func (s *Service) login(ctx context.Context, profile store.Profile, current *con
 		}
 		return nil
 	}
+	var asked atomic.Bool
 	session, err := s.connect(ctx, settings, func(ctx context.Context, challenge atrust.Challenge) (atrust.Answer, error) {
 		if renewing {
 			return atrust.Answer{}, errors.New("需要重新登录")
+		}
+		asked.Store(true)
+		s.logs.Addf(LogWarn, "接入点「%s」需要完成验证（%s）", profile.Name, challengeLabel(challenge))
+		if autoReconnect {
+			s.notify(NotifyEvent{
+				ProfileID:   profile.ID,
+				ProfileName: profile.Name,
+				Title:       "nelan 需要重新验证",
+				Body:        "接入点「" + profile.Name + "」重新连接需要完成验证，请点击处理。",
+				NeedsAuth:   true,
+			})
 		}
 		return s.ask(ctx, profile.ID, current, challenge)
 	})
@@ -92,7 +151,7 @@ func (s *Service) login(ctx context.Context, profile store.Profile, current *con
 		if session != nil {
 			_ = session.Close()
 		}
-		return
+		return false, asked.Load()
 	}
 	defer s.mu.Unlock()
 	current.prompt, current.answer = nil, nil
@@ -103,24 +162,51 @@ func (s *Service) login(ctx context.Context, profile store.Profile, current *con
 		}
 		current.passphrase = ""
 		current.resume = nil
-		current.cancel()
+		if !(renewing && autoReconnect) {
+			current.cancel()
+		}
+		s.rebuildLocked()
+		if !renewing {
+			s.logs.Addf(LogError, "接入点「%s」登录失败：%v", profile.Name, err)
+		}
+		return false, asked.Load()
+	}
+	current.session = session
+	current.resources = slices.Clone(session.Resources())
+	current.status = Online
+	current.problem = ""
+	if profile.Remember {
+		current.passphrase = passphrase
+		if passphrase != "" && s.secrets != nil && s.secrets.Set(profile.ID+".password", []byte(passphrase)) != nil {
+			current.problem = "系统凭据库不可用，凭据仅保留在本次运行中"
+		}
 	} else {
-		current.session = session
-		current.resources = slices.Clone(session.Resources())
-		current.status = Online
-		if profile.Remember {
-			current.passphrase = passphrase
-			if passphrase != "" && s.secrets != nil && s.secrets.Set(profile.ID+".password", []byte(passphrase)) != nil {
-				current.problem = "系统凭据库不可用，凭据仅保留在本次运行中"
-			}
-		} else {
-			current.passphrase = ""
-		}
-		if health, ok := session.(sessionHealth); ok {
-			s.workers.Go(func() { s.monitorSession(ctx, profile, current, health) })
-		}
+		current.passphrase = ""
+	}
+	if health, ok := session.(sessionHealth); ok {
+		s.workers.Go(func() { s.monitorSession(ctx, profile, current, health) })
 	}
 	s.rebuildLocked()
+	s.logs.Addf(LogInfo, "接入点「%s」已连接（%d 条资源规则）", profile.Name, len(current.resources))
+	return true, asked.Load()
+}
+
+func challengeLabel(c atrust.Challenge) string {
+	switch c.Kind {
+	case "click-captcha":
+		return "点击验证码"
+	case "text-captcha":
+		return "图形验证码"
+	case "external":
+		return "浏览器认证"
+	case "code":
+		if c.CodeKind != "" {
+			return "动态验证/" + c.CodeKind
+		}
+		return "动态验证码"
+	default:
+		return "用户验证"
+	}
 }
 
 func (s *Service) ask(ctx context.Context, id string, current *connection, challenge atrust.Challenge) (atrust.Answer, error) {
@@ -178,16 +264,49 @@ func (s *Service) Disconnect(id string, forget bool) error {
 	}
 	previous := &connection{status: Offline, resources: current.resources}
 	index := s.profileIndex(id)
+	name := id
+	if index >= 0 {
+		name = s.config.Profiles[index].Name
+	}
 	if !forget && index >= 0 && s.config.Profiles[index].Remember {
 		previous.resume, previous.passphrase = current.resume, current.passphrase
 	}
 	s.connections[id] = previous
 	s.rebuildLocked()
 	s.mu.Unlock()
+	if forget {
+		s.logs.Addf(LogInfo, "接入点「%s」已断开并清除保存的凭据", name)
+	} else {
+		s.logs.Addf(LogInfo, "接入点「%s」已断开连接", name)
+	}
 	if current.session != nil {
 		return errors.Join(err, current.session.Close())
 	}
 	return err
+}
+
+func (s *Service) DisconnectAll(forget bool) error {
+	s.mu.Lock()
+	var ids []string
+	for _, profile := range s.config.Profiles {
+		if current := s.connections[profile.ID]; current != nil && current.status != Offline {
+			ids = append(ids, profile.ID)
+		}
+	}
+	for id, current := range s.connections {
+		if current != nil && current.status != Offline && !slices.Contains(ids, id) {
+			ids = append(ids, id)
+		}
+	}
+	s.mu.Unlock()
+
+	var errs []error
+	for _, id := range ids {
+		if err := s.Disconnect(id, forget); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 func (s *Service) forgetLocked(id string) error {
@@ -224,6 +343,7 @@ func (s *Service) Close() {
 		_ = conn.Conn.Close()
 	}
 	clear(s.flows)
+	s.activeFlows.Store(0)
 	clear(s.connections)
 	s.mu.Unlock()
 	for _, session := range sessions {
@@ -246,8 +366,12 @@ func (s *Service) DialContext(ctx context.Context, network, address string) (net
 	if err != nil {
 		var conflict *routing.Conflict
 		if errors.As(err, &conflict) {
+			shouldLog := s.conflict == nil || s.conflict.Target != conflict.Target
 			s.conflict = conflict
 			s.signalLocked()
+			if shouldLog {
+				s.logs.Addf(LogWarn, "检测到路由归属冲突：%s（%d 个候选接入点）", target.Address(), len(conflict.Candidates))
+			}
 		}
 		s.mu.Unlock()
 		return nil, err
@@ -268,6 +392,9 @@ func (s *Service) DialContext(ctx context.Context, network, address string) (net
 	}
 	tracked := &flow{Conn: conn, service: s, target: target, profileID: id}
 	s.flows[tracked] = struct{}{}
+	s.activeFlows.Store(int64(len(s.flows)))
+	s.totalConns.Add(1)
+	s.signalLocked()
 	return tracked, nil
 }
 
@@ -278,9 +405,29 @@ type flow struct {
 	profileID string
 }
 
+func (f *flow) Read(p []byte) (int, error) {
+	n, err := f.Conn.Read(p)
+	if n > 0 {
+		f.service.rxBytes.Add(int64(n))
+	}
+	return n, err
+}
+
+func (f *flow) Write(p []byte) (int, error) {
+	n, err := f.Conn.Write(p)
+	if n > 0 {
+		f.service.txBytes.Add(int64(n))
+	}
+	return n, err
+}
+
 func (f *flow) Close() error {
 	f.service.mu.Lock()
-	delete(f.service.flows, f)
+	if _, tracked := f.service.flows[f]; tracked {
+		delete(f.service.flows, f)
+		f.service.activeFlows.Store(int64(len(f.service.flows)))
+		f.service.signalLocked()
+	}
 	f.service.mu.Unlock()
 	return f.Conn.Close()
 }

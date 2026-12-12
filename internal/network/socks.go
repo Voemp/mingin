@@ -1,4 +1,4 @@
-// Package network holds Mingin's local entry points. The first is a loopback
+// Package network holds nelan's local entry points. The first is a loopback
 // SOCKS5 server that speaks TCP CONNECT with no authentication, per RFC 1928.
 package network
 
@@ -167,6 +167,14 @@ func (s *SOCKS) handle(client net.Conn) {
 		} else if rep != repDrop {
 			writeReply(client, rep, nil)
 		}
+		if rep != repDrop {
+			if wc, ok := client.(writeCloser); ok {
+				_ = wc.CloseWrite()
+			}
+			_ = client.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+			var drain [64]byte
+			_, _ = client.Read(drain[:])
+		}
 		return
 	}
 	if err := client.SetDeadline(time.Time{}); err != nil {
@@ -193,7 +201,8 @@ func (s *SOCKS) handshake(client net.Conn) (net.Conn, byte) {
 	if head[0] != verSOCKS5 {
 		return nil, repDrop
 	}
-	methods := make([]byte, head[1])
+	var methodsBuf [255]byte
+	methods := methodsBuf[:head[1]]
 	if _, err := io.ReadFull(client, methods); err != nil {
 		return nil, repGeneralFailure
 	}
@@ -244,7 +253,8 @@ func readTarget(r io.Reader, atyp byte) (string, byte) {
 		if _, err := io.ReadFull(r, n[:]); err != nil {
 			return "", repGeneralFailure
 		}
-		name := make([]byte, n[0])
+		var nameBuf [255]byte
+		name := nameBuf[:n[0]]
 		if _, err := io.ReadFull(r, name); err != nil {
 			return "", repGeneralFailure
 		}
@@ -275,6 +285,9 @@ func replyCode(err error) byte {
 	case errors.Is(err, syscall.EHOSTUNREACH):
 		return repHostUnreachable
 	default:
+		if rep, ok := platformReplyCode(err); ok {
+			return rep
+		}
 		return repGeneralFailure
 	}
 }
@@ -284,23 +297,24 @@ func replyCode(err error) byte {
 // local address when that is encodable.
 func writeReply(w io.Writer, rep byte, bind net.Addr) {
 	var atyp byte = atypIPv4
-	addr := []byte{0, 0, 0, 0}
+	var buf [22]byte
+	addrLen := 4
 	port := 0
 	if rep == repSucceeded {
 		if tcp, ok := bind.(*net.TCPAddr); ok && tcp.IP != nil {
 			port = tcp.Port
 			if v4 := tcp.IP.To4(); v4 != nil {
-				addr = v4
+				copy(buf[4:8], v4)
 			} else if len(tcp.IP) == net.IPv6len {
-				atyp, addr = byte(atypIPv6), tcp.IP.To16()
+				atyp, addrLen = byte(atypIPv6), net.IPv6len
+				copy(buf[4:20], tcp.IP.To16())
 			}
 		}
 	}
-	msg := make([]byte, 0, 4+len(addr)+2)
-	msg = append(msg, verSOCKS5, rep, 0x00, atyp)
-	msg = append(msg, addr...)
-	msg = append(msg, byte(port>>8), byte(port))
-	_, _ = w.Write(msg)
+	buf[0], buf[1], buf[2], buf[3] = verSOCKS5, rep, 0x00, atyp
+	buf[4+addrLen] = byte(port >> 8)
+	buf[4+addrLen+1] = byte(port)
+	_, _ = w.Write(buf[:4+addrLen+2])
 }
 
 // relay copies both directions until each side finishes, propagating
@@ -315,10 +329,20 @@ func Relay(a, b net.Conn) {
 	wg.Wait()
 }
 
+var relayBufPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, 32*1024)
+		return &buf
+	},
+}
+
 type writeCloser interface{ CloseWrite() error }
 
 func copyHalf(dst, src net.Conn) {
-	if _, err := io.Copy(dst, src); err != nil {
+	bufp := relayBufPool.Get().(*[]byte)
+	_, err := io.CopyBuffer(dst, src, *bufp)
+	relayBufPool.Put(bufp)
+	if err != nil {
 		_ = dst.Close()
 		_ = src.Close()
 		return

@@ -1,0 +1,431 @@
+package workspace
+
+import (
+	"fmt"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/ui"
+
+	"nelan/internal/app"
+	"nelan/internal/atrust"
+	"nelan/internal/ui/kit"
+)
+
+type clickPoint struct {
+	displayX float32
+	displayY float32
+	natX     int
+	natY     int
+}
+
+var markerLabelStyle = style.Of(
+	style.FontSize(11),
+	style.FontWeight(style.Bold),
+)
+
+func (w *workspace) challengeModalLocked() bool {
+	id := w.challengeProfileID.Peek()
+	if id == "" {
+		return false
+	}
+	p := lookup(w.state.Peek(), id)
+	return p.ID != "" && p.Status == app.Connecting
+}
+
+func challengeStepTitle(ch atrust.Challenge) string {
+	switch ch.Kind {
+	case "click-captcha":
+		return "图形点选验证"
+	case "text-captcha":
+		return "图形验证码"
+	case "external":
+		return "浏览器认证"
+	case "code":
+		switch ch.CodeKind {
+		case "sms":
+			return "短信验证码"
+		case "totp":
+			return "动态口令 (TOTP)"
+		case "radius":
+			return "RADIUS 验证码"
+		case "device":
+			return "信任设备验证"
+		default:
+			return "动态验证码"
+		}
+	default:
+		return "完成登录验证"
+	}
+}
+
+func (w *workspace) renderChallengeModal() {
+	kit.Modal(w.challengeOpen, 440, func(panel ui.Element) {
+		c := ui.Current()
+		waitingNext := ui.NewSignal(false)
+
+		currentPromptID := func() uint64 {
+			id := w.challengeProfileID.Get()
+			if id == "" {
+				return 0
+			}
+			p := lookup(w.state.Get(), id)
+			if p.Pending == nil {
+				return 0
+			}
+			return p.Pending.ID
+		}
+
+		// Reset waitingNext whenever the gateway issues a new prompt.
+		ui.Watch(currentPromptID, func(nextID, prevID uint64) {
+			if nextID != 0 && nextID != prevID {
+				waitingNext.Set(false)
+			}
+		})
+
+		cancelChallenge := func() {
+			id := w.challengeProfileID.Peek()
+			w.challengeProfileID.Set("")
+			w.challengeOpen.Set(false)
+			if id != "" {
+				w.run(func() error { return w.service.Disconnect(id, false) }, nil)
+			}
+		}
+
+		renderFooter := func(submitDisabled func() bool, onSubmit func()) {
+			ui.Row().Style(style.Width(style.Fill), style.Justify(style.SpaceBetween), style.Align(style.Center)).Children(func() {
+				kit.Button("取消登录",
+					kit.WithVariant(kit.ButtonSecondary),
+					kit.WithSize(kit.SizeMD),
+					kit.WithKey("btn-cancel-challenge"),
+					kit.WithOnClick(cancelChallenge),
+				)
+				if onSubmit != nil {
+					kit.Button("提交验证",
+						kit.WithVariant(kit.ButtonPrimary),
+						kit.WithSize(kit.SizeMD),
+						kit.WithKey("btn-submit-challenge"),
+						kit.WithDisabled(submitDisabled),
+						kit.WithOnClick(onSubmit),
+					)
+				}
+			})
+		}
+
+		panel.Key("modal-challenge").Children(func() {
+			// Header
+			ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Justify(style.SpaceBetween), style.Gap(10)).Children(func() {
+				ui.Row().Style(style.Grow(1), style.MinWidth(0), style.Align(style.Center), style.Gap(8)).Children(func() {
+					kit.Icon(kit.IconKey, 18, kit.Tokens.AccentFg)
+					ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Gap(2)).Children(func() {
+						ui.Text(func() string {
+							id := w.challengeProfileID.Get()
+							p := lookup(w.state.Get(), id)
+							if p.Pending != nil {
+								return challengeStepTitle(p.Pending.Challenge)
+							}
+							return "登录验证"
+						}).Style(kit.TextTitle)
+
+						ui.Text(func() string {
+							id := w.challengeProfileID.Get()
+							p := lookup(w.state.Get(), id)
+							if p.Name != "" {
+								return "接入点「" + p.Name + "」"
+							}
+							return "请完成安全验证"
+						}).Style(kit.TextCaption)
+					})
+				})
+				kit.StatusBadgeDynamic(func() string {
+					if waitingNext.Get() || currentPromptID() == 0 {
+						return "验证中"
+					}
+					return "待验证"
+				}, func() kit.StatusTone {
+					if waitingNext.Get() || currentPromptID() == 0 {
+						return kit.ToneWarning
+					}
+					return kit.ToneAccent
+				})
+			})
+
+			// Body dynamically swaps between challenge steps inside the same modal.
+			ui.DynamicOn(currentPromptID, func(promptID uint64) {
+				if promptID == 0 {
+					ui.Box().Style(
+						style.Width(style.Fill),
+						style.Padding(24, 16),
+						style.Radius(12),
+						style.Background(kit.Tokens.SubCardBg),
+						style.BorderWidth(1),
+						style.BorderColor(kit.Tokens.Border),
+						style.Align(style.Center),
+						style.Justify(style.Center),
+					).Children(func() {
+						ui.Text("正在验证，等待下一步…").Style(kit.TextMuted)
+					})
+					renderFooter(nil, nil)
+					return
+				}
+
+				id := w.challengeProfileID.Peek()
+				p := lookup(w.state.Peek(), id)
+				if p.Pending == nil {
+					renderFooter(nil, nil)
+					return
+				}
+				prompt := *p.Pending
+				ch := prompt.Challenge
+				errMsg := ui.NewSignal("")
+
+				if ch.Message != "" {
+					ui.Text(ch.Message).Style(kit.TextBody)
+				}
+
+				if ch.Kind == "click-captcha" {
+					w.renderClickCaptchaStep(id, prompt, ch, waitingNext, errMsg, renderFooter)
+					return
+				}
+
+				w.renderCodeChallengeStep(c, id, prompt, ch, waitingNext, errMsg, renderFooter)
+			})
+		})
+	}, kit.WithModalLocked(w.challengeModalLocked), kit.WithModalTitle("登录验证"))
+}
+
+func (w *workspace) renderClickCaptchaStep(
+	profileID string,
+	prompt app.Prompt,
+	ch atrust.Challenge,
+	waitingNext *ui.Signal[bool],
+	errMsg *ui.Signal[string],
+	renderFooter func(submitDisabled func() bool, onSubmit func()),
+) {
+	points := ui.NewSignalFunc([]clickPoint(nil), nil)
+	pointsSeq := ui.NewSignal(0)
+	var natW, natH float32
+
+	if len(ch.Image) > 0 {
+		bitmap, err := ui.DecodeBitmap(ch.Image)
+		if err != nil {
+			ui.Text("无法解析点选验证码图片，请取消后重试。").Style(kit.TextCaption, style.TextColor(kit.Tokens.Danger))
+		} else {
+			natW, natH = ui.ImageSize(bitmap)
+			dispW, dispH := natW, natH
+			if dispW > 360 {
+				dispH = dispH * 360 / dispW
+				dispW = 360
+			}
+
+			ui.Box().Style(
+				style.Padding(6),
+				style.Radius(12),
+				style.Background(kit.Tokens.SubCardBg),
+				style.BorderWidth(1),
+				style.BorderColor(kit.Tokens.Border),
+				style.Align(style.Center),
+				style.Justify(style.Center),
+			).Children(func() {
+				imgEl := ui.Image(bitmap).Style(
+					style.Width(dispW),
+					style.Height(dispH),
+					style.Radius(8),
+					style.Cursor(style.CursorPointer),
+				)
+				imgEl.Key("captcha-click-image").Label("点选验证码图片")
+
+				ui.Watch(pointsSeq.Get, func(_, _ int) {
+					imgEl.Repaint()
+				})
+
+				imgEl.DrawOver(func(p *ui.Painter, r ui.Rect) {
+					pts := points.Peek()
+					accent := p.Theme().Resolve(kit.Tokens.Accent)
+					halo := style.Hex("#FFFFFF")
+					fg := style.Hex("#FFFFFF")
+					for i, pt := range pts {
+						cx := r.X + pt.displayX
+						cy := r.Y + pt.displayY
+						outer := ui.Rect{X: cx - 11, Y: cy - 11, W: 22, H: 22}
+						inner := ui.Rect{X: cx - 9, Y: cy - 9, W: 18, H: 18}
+						p.Fill(outer, halo, 11)
+						p.Fill(inner, accent, 9)
+
+						label := strconv.Itoa(i + 1)
+						layout := p.ShapeText(label, markerLabelStyle, 0)
+						p.Text(layout, cx-layout.Width/2, cy-layout.Height/2, fg)
+					}
+				})
+
+				imgEl.OnPointer(func(ev ui.PointerEvent) {
+					if waitingNext.Peek() {
+						return
+					}
+					if ev.Kind == ui.PointerPress && ev.Button == 0 && ev.X >= 0 && ev.X < dispW && ev.Y >= 0 && ev.Y < dispH {
+						errMsg.Set("")
+						nx := int(ev.X * natW / dispW)
+						ny := int(ev.Y * natH / dispH)
+						next := append(slices.Clone(points.Peek()), clickPoint{
+							displayX: ev.X,
+							displayY: ev.Y,
+							natX:     nx,
+							natY:     ny,
+						})
+						points.Set(next)
+						pointsSeq.Set(pointsSeq.Peek() + 1)
+					}
+				})
+			})
+		}
+	}
+
+	ui.Row().Style(style.Width(style.Fill), style.Align(style.Center), style.Justify(style.SpaceBetween)).Children(func() {
+		ui.Text(func() string {
+			return fmt.Sprintf("已选 %d 处", len(points.Get()))
+		}).Style(kit.TextCaption)
+
+		ui.Row().Style(style.Gap(8)).Children(func() {
+			kit.Button("撤销",
+				kit.WithSize(kit.SizeSM),
+				kit.WithVariant(kit.ButtonSecondary),
+				kit.WithKey("btn-captcha-undo"),
+				kit.WithDisabled(func() bool { return len(points.Get()) == 0 || waitingNext.Get() }),
+				kit.WithOnClick(func() {
+					cur := points.Peek()
+					if len(cur) == 0 {
+						return
+					}
+					points.Set(slices.Clone(cur[:len(cur)-1]))
+					pointsSeq.Set(pointsSeq.Peek() + 1)
+				}),
+			)
+			kit.Button("重选",
+				kit.WithSize(kit.SizeSM),
+				kit.WithVariant(kit.ButtonSecondary),
+				kit.WithKey("btn-captcha-reset"),
+				kit.WithDisabled(func() bool { return len(points.Get()) == 0 || waitingNext.Get() }),
+				kit.WithOnClick(func() {
+					points.Set(nil)
+					pointsSeq.Set(pointsSeq.Peek() + 1)
+				}),
+			)
+		})
+	})
+
+	ui.Show(func() bool { return errMsg.Get() != "" }, func() {
+		ui.Text(errMsg).Style(kit.TextCaption, style.TextColor(kit.Tokens.Danger))
+	})
+
+	ui.Show(waitingNext, func() {
+		ui.Text("正在验证，等待下一步…").Style(kit.TextCaption, style.TextColor(kit.Tokens.AccentFg))
+	})
+
+	renderFooter(
+		func() bool { return len(points.Get()) == 0 || waitingNext.Get() },
+		func() {
+			cur := points.Peek()
+			if len(cur) == 0 {
+				errMsg.Set("请先点击图片中的目标位置")
+				return
+			}
+			ansPts := make([][2]int, len(cur))
+			for i, pt := range cur {
+				ansPts[i] = [2]int{pt.natX, pt.natY}
+			}
+			waitingNext.Set(true)
+			w.service.Answer(profileID, prompt.ID, atrust.Answer{
+				Points: ansPts,
+				Width:  int(natW),
+				Height: int(natH),
+			})
+		},
+	)
+}
+
+func (w *workspace) renderCodeChallengeStep(
+	c *ui.Context,
+	profileID string,
+	prompt app.Prompt,
+	ch atrust.Challenge,
+	waitingNext *ui.Signal[bool],
+	errMsg *ui.Signal[string],
+	renderFooter func(submitDisabled func() bool, onSubmit func()),
+) {
+	codeText := ui.NewSignal("")
+
+	if len(ch.Image) > 0 {
+		bitmap, err := ui.DecodeBitmap(ch.Image)
+		if err == nil {
+			w0, h0 := ui.ImageSize(bitmap)
+			if w0 > 320 {
+				h0 = h0 * 320 / w0
+				w0 = 320
+			}
+			ui.Box().Style(
+				style.Padding(8),
+				style.Radius(10),
+				style.Background(kit.Tokens.SubCardBg),
+				style.BorderWidth(1),
+				style.BorderColor(kit.Tokens.Border),
+				style.Align(style.Center),
+			).Children(func() {
+				ui.Image(bitmap).Style(style.Width(w0), style.Height(h0), style.Radius(6))
+			})
+		}
+	}
+
+	if ch.Kind == "external" && ch.URL != "" {
+		ui.Row().Style(style.Width(style.Fill)).Children(func() {
+			kit.Button("打开浏览器",
+				kit.WithVariant(kit.ButtonSoftAccent),
+				kit.WithIcon(kit.IconExternalLink),
+				kit.WithKey("btn-open-external"),
+				kit.WithOnClick(func() { c.OpenURL(ch.URL) }),
+			)
+		})
+	}
+
+	label := challengeStepTitle(ch)
+	placeholder := "请输入验证码"
+	if ch.Kind == "external" {
+		label = "回调地址"
+		placeholder = "粘贴认证完成后的回调地址"
+	}
+
+	submitCode := func() {
+		if waitingNext.Peek() {
+			return
+		}
+		val := strings.TrimSpace(codeText.Peek())
+		if val == "" {
+			errMsg.Set("请输入验证内容")
+			return
+		}
+		errMsg.Set("")
+		waitingNext.Set(true)
+		codeText.Set("")
+		w.service.Answer(profileID, prompt.ID, atrust.Answer{Text: val})
+	}
+
+	kit.TextField(codeText,
+		kit.WithLabel(label),
+		kit.WithPlaceholder(placeholder),
+		kit.WithPassword(false),
+		kit.WithKey("input-challenge-code"),
+		kit.WithFullWidth(),
+		kit.WithOnSubmit(submitCode),
+	)
+
+	ui.Show(func() bool { return errMsg.Get() != "" }, func() {
+		ui.Text(errMsg).Style(kit.TextCaption, style.TextColor(kit.Tokens.Danger))
+	})
+
+	ui.Show(waitingNext, func() {
+		ui.Text("正在验证，等待下一步…").Style(kit.TextCaption, style.TextColor(kit.Tokens.AccentFg))
+	})
+
+	renderFooter(waitingNext.Get, submitCode)
+}

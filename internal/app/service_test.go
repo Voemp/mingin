@@ -16,11 +16,11 @@ import (
 
 	"golang.org/x/net/proxy"
 
-	"mingin/internal/app"
-	"mingin/internal/atrust"
-	"mingin/internal/network"
-	"mingin/internal/routing"
-	"mingin/internal/store"
+	"nelan/internal/app"
+	"nelan/internal/atrust"
+	"nelan/internal/network"
+	"nelan/internal/routing"
+	"nelan/internal/store"
 )
 
 type gateway struct {
@@ -83,7 +83,7 @@ func TestTwoGatewaysThroughSOCKS(t *testing.T) {
 	}
 	defer listener.Close()
 	address := listener.Addr().String()
-	if executable := os.Getenv("MINGIN_TEST_MIHOMO"); executable != "" {
+	if executable := os.Getenv("NELAN_TEST_MIHOMO"); executable != "" {
 		address = startMihomo(t, executable, address)
 	}
 	dialer, err := proxy.SOCKS5("tcp", address, nil, proxy.Direct)
@@ -174,13 +174,13 @@ mode: rule
 log-level: debug
 find-process-mode: off
 proxies:
-  - name: Mingin
+  - name: nelan
     type: socks5
     server: 127.0.0.1
     port: %s
 rules:
-  - DOMAIN,shared.test,Mingin
-  - IP-CIDR,192.0.2.5/32,Mingin,no-resolve
+  - DOMAIN,shared.test,nelan
+  - IP-CIDR,192.0.2.5/32,nelan,no-resolve
   - MATCH,REJECT
 `, port, upstreamPort)
 	path := filepath.Join(dir, "config.yaml")
