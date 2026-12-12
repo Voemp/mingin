@@ -1822,12 +1822,24 @@ func TestHomeEmptyStateWithoutRedundantAddButton(t *testing.T) {
 	assertCleanUI(t, tt)
 }
 
-func TestHomeHeroCardHoverPortalGlow(t *testing.T) {
-	service, err := app.Open(filepath.Join(t.TempDir(), "config.json"), nil, nil)
+func TestHomeHeroCardOnlinePortalGlow(t *testing.T) {
+	service, err := app.Open(filepath.Join(t.TempDir(), "config.json"), nil, func(_ context.Context, _ atrust.Settings, _ func(context.Context, atrust.Challenge) (atrust.Answer, error)) (app.Session, error) {
+		return &fakeSession{}, nil
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer service.Close()
+
+	if err := service.SaveProfile(store.Profile{
+		ID:       "p-office",
+		Name:     "办公网",
+		Gateway:  "office.example.com",
+		Method:   "auth/psw",
+		Username: "alice",
+	}); err != nil {
+		t.Fatal(err)
+	}
 
 	tt := ui.NewTester(workspace.View(service, network.DefaultSOCKSAddress, workspace.NetworkOptions{}), 1080, 700)
 	defer tt.Close()
@@ -1840,90 +1852,129 @@ func TestHomeHeroCardHoverPortalGlow(t *testing.T) {
 	const markScale = 1.24
 	tx := heroRect.X + heroRect.W - 100*markScale + 14
 	ty := heroRect.Y + heroRect.H - 100*markScale + 18
-	portalPt := image.Pt(int(tx+49*markScale), int(ty+54*markScale))
+	portalPt := image.Pt(int(tx+50*markScale), int(ty+54*markScale))
 
 	lumaAt := func(img *image.RGBA, pt image.Point) float64 {
 		c := img.RGBAAt(pt.X, pt.Y)
 		return 0.2126*float64(c.R) + 0.7152*float64(c.G) + 0.0722*float64(c.B)
+	}
+	waitFrameUntil := func(desc string, cond func() bool) {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for {
+			tt.Frame()
+			if cond() {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("等待超时（%s），当前文本：%v", desc, tt.Texts())
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
 	}
 
 	restImg := tt.Image()
 	restRGBA := restImg.RGBAAt(portalPt.X, portalPt.Y)
 	restLuma := lumaAt(restImg, portalPt)
 
-	// Hover over heroCard and advance partway through the ~260ms EaseOut glow.
+	// Standby: hovering over home-hero-card must NOT trigger portal glow or change any pixel.
 	if err := tt.Hover("home-hero-card"); err != nil {
 		t.Fatalf("悬停 home-hero-card 失败：%v", err)
 	}
+	tt.Advance(260 * time.Millisecond)
+	hoverImg := tt.Image()
+	minX := max(0, int(heroRect.X))
+	minY := max(0, int(heroRect.Y))
+	maxX := min(restImg.Bounds().Max.X, int(heroRect.X+heroRect.W))
+	maxY := min(restImg.Bounds().Max.Y, int(heroRect.Y+heroRect.H))
+	for y := minY; y < maxY; y++ {
+		for x := minX; x < maxX; x++ {
+			c1 := restImg.RGBAAt(x, y)
+			c2 := hoverImg.RGBAAt(x, y)
+			if c1 != c2 {
+				t.Fatalf("待机状态下悬停 home-hero-card 不应改变外观：pixel(%d,%d) rest=%+v hover=%+v", x, y, c1, c2)
+			}
+		}
+	}
+	tt.MoveTo(ui.Point{X: 4, Y: 4})
+	tt.Frame()
+
+	// Connect profile -> portal smoothly brightens across animation frames and settles at full glow.
+	if err := service.Connect("p-office", "pw"); err != nil {
+		t.Fatal(err)
+	}
+	waitFrameUntil("p-office online", func() bool {
+		return tt.HasText("在线运行")
+	})
 	tt.Advance(48 * time.Millisecond)
-	midHoverLuma := lumaAt(tt.Image(), portalPt)
-	if midHoverLuma <= restLuma+5 {
-		t.Fatalf("悬停动画中段应明显提亮：rest=%.1f mid=%.1f", restLuma, midHoverLuma)
+	midOnlineLuma := lumaAt(tt.Image(), portalPt)
+	if midOnlineLuma <= restLuma+5 {
+		t.Fatalf("在线状态点亮中段应明显提亮：rest=%.1f mid=%.1f", restLuma, midOnlineLuma)
 	}
 
-	// Advance past completion: portal doorway should reach full luminous glow and settle.
 	tt.Advance(240 * time.Millisecond)
 	fullImg := tt.Image()
 	fullRGBA := fullImg.RGBAAt(portalPt.X, portalPt.Y)
 	fullLuma := lumaAt(fullImg, portalPt)
-	if fullLuma <= midHoverLuma+2 || fullLuma <= restLuma+80 {
-		t.Fatalf("悬停完成时门洞应呈现明亮白蓝辉光：rest=%+v(%.1f) mid=%.1f full=%+v(%.1f)", restRGBA, restLuma, midHoverLuma, fullRGBA, fullLuma)
+	if fullLuma <= midOnlineLuma+2 || fullLuma <= restLuma+80 {
+		t.Fatalf("在线状态点亮完成时门洞应呈现明亮白蓝辉光：rest=%+v(%.1f) mid=%.1f full=%+v(%.1f)", restRGBA, restLuma, midOnlineLuma, fullRGBA, fullLuma)
 	}
-	if tt.FrameRequested() {
-		t.Fatal("悬停动画完成后不应继续请求动画帧")
+	// Advance further and confirm the portal glow has settled (LiveDot continues pulsing separately).
+	tt.Advance(64 * time.Millisecond)
+	if settledLuma := lumaAt(tt.Image(), portalPt); math.Abs(settledLuma-fullLuma) > 0.5 {
+		t.Fatalf("在线点亮动画完成后门洞亮度应保持稳定：full=%.2f settled=%.2f", fullLuma, settledLuma)
 	}
 
-	// Unhover and advance partway, then to rest.
-	tt.MoveTo(ui.Point{X: 4, Y: 4})
+	// Disconnect profile -> portal smoothly dims back to the calm watermark.
+	if err := service.Disconnect("p-office", false); err != nil {
+		t.Fatal(err)
+	}
+	waitFrameUntil("p-office offline", func() bool {
+		return tt.HasText("待机")
+	})
 	tt.Advance(48 * time.Millisecond)
-	midUnhoverLuma := lumaAt(tt.Image(), portalPt)
-	if midUnhoverLuma >= fullLuma-5 || midUnhoverLuma <= restLuma+5 {
-		t.Fatalf("移出悬停中段应平滑回落：rest=%.1f midUnhover=%.1f full=%.1f", restLuma, midUnhoverLuma, fullLuma)
+	midOfflineLuma := lumaAt(tt.Image(), portalPt)
+	if midOfflineLuma >= fullLuma-5 || midOfflineLuma <= restLuma+5 {
+		t.Fatalf("离线回落中段应平滑变暗：rest=%.1f midOffline=%.1f full=%.1f", restLuma, midOfflineLuma, fullLuma)
 	}
 
 	tt.Advance(240 * time.Millisecond)
 	restoredLuma := lumaAt(tt.Image(), portalPt)
 	if math.Abs(restoredLuma-restLuma) > 1.0 {
-		t.Fatalf("移出悬停后门洞未恢复静息亮度：rest=%.1f restored=%.1f", restLuma, restoredLuma)
+		t.Fatalf("离线后门洞未恢复静息亮度：rest=%.1f restored=%.1f", restLuma, restoredLuma)
 	}
 	if tt.FrameRequested() {
-		t.Fatal("移出悬停动画完成后不应继续请求动画帧")
-	}
-
-	// Mid-flight retargeting: hover partway, then leave immediately without snapping to full.
-	if err := tt.Hover("home-hero-card"); err != nil {
-		t.Fatal(err)
-	}
-	tt.Advance(48 * time.Millisecond)
-	tt.MoveTo(ui.Point{X: 4, Y: 4})
-	retargetLuma := lumaAt(tt.Image(), portalPt)
-	if retargetLuma <= restLuma+5 || retargetLuma >= fullLuma-5 {
-		t.Fatalf("中途离开悬停应从当前亮度平滑折返：rest=%.1f retarget=%.1f full=%.1f", restLuma, retargetLuma, fullLuma)
-	}
-	tt.Advance(280 * time.Millisecond)
-	if math.Abs(lumaAt(tt.Image(), portalPt)-restLuma) > 1.0 {
-		t.Fatalf("中途折返结束后未恢复静息亮度：rest=%.1f got=%.1f", restLuma, lumaAt(tt.Image(), portalPt))
+		t.Fatal("离线回落动画完成后不应继续请求动画帧")
 	}
 
 	// Reduced motion: snaps cleanly without multi-frame tweening.
 	tt.SetReduceMotion(true)
-	if err := tt.Hover("home-hero-card"); err != nil {
+	if err := service.Connect("p-office", "pw"); err != nil {
 		t.Fatal(err)
 	}
-	reducedHoverLuma := lumaAt(tt.Image(), portalPt)
-	if math.Abs(reducedHoverLuma-fullLuma) > 2.0 {
-		t.Fatalf("ReduceMotion 下悬停应立即到达终态亮度：want=%.1f got=%.1f", fullLuma, reducedHoverLuma)
+	waitFrameUntil("p-office online (reduce motion)", func() bool {
+		return tt.HasText("在线运行")
+	})
+	reducedOnlineLuma := lumaAt(tt.Image(), portalPt)
+	if math.Abs(reducedOnlineLuma-fullLuma) > 2.0 {
+		t.Fatalf("ReduceMotion 下在线应立即到达终态亮度：want=%.1f got=%.1f", fullLuma, reducedOnlineLuma)
 	}
-	tt.MoveTo(ui.Point{X: 4, Y: 4})
+
+	if err := service.Disconnect("p-office", false); err != nil {
+		t.Fatal(err)
+	}
+	waitFrameUntil("p-office offline (reduce motion)", func() bool {
+		return tt.HasText("待机")
+	})
 	reducedRestLuma := lumaAt(tt.Image(), portalPt)
 	if math.Abs(reducedRestLuma-restLuma) > 2.0 {
-		t.Fatalf("ReduceMotion 下移出悬停应立即恢复静息亮度：want=%.1f got=%.1f", restLuma, reducedRestLuma)
+		t.Fatalf("ReduceMotion 下离线应立即恢复静息亮度：want=%.1f got=%.1f", restLuma, reducedRestLuma)
 	}
 
 	assertCleanUI(t, tt)
 }
 
-func TestNonClickableCardsHaveNoHoverWhileHeroGlows(t *testing.T) {
+func TestNonClickableCardsHaveNoHover(t *testing.T) {
 	service, err := app.Open(filepath.Join(t.TempDir(), "config.json"), nil, func(_ context.Context, _ atrust.Settings, _ func(context.Context, atrust.Challenge) (atrust.Answer, error)) (app.Session, error) {
 		return &fakeSession{
 			resources: []routing.Resource{
@@ -1997,8 +2048,9 @@ func TestNonClickableCardsHaveNoHoverWhileHeroGlows(t *testing.T) {
 		}
 	}
 
-	// Home: SOCKS5 card, System Proxy card, TUN Mode card, and offline Profile card must have no hover effect.
+	// Home: Hero card, SOCKS5 card, System Proxy card, TUN Mode card, and offline Profile card must have no hover effect.
 	for _, cardLabel := range []string{
+		"home-hero-card",
 		"home-socks-card",
 		"home-proxy-card",
 		"home-tun-card",
@@ -2007,32 +2059,7 @@ func TestNonClickableCardsHaveNoHoverWhileHeroGlows(t *testing.T) {
 		assertNoCardHoverEffect(cardLabel)
 	}
 
-	// Home: heroCard MUST still glow on hover.
-	heroRect, ok := tt.Find("home-hero-card")
-	if !ok {
-		t.Fatal("未找到 home-hero-card")
-	}
-	const markScale = 1.24
-	tx := heroRect.X + heroRect.W - 100*markScale + 14
-	ty := heroRect.Y + heroRect.H - 100*markScale + 18
-	portalPt := image.Pt(int(tx+49*markScale), int(ty+54*markScale))
-	lumaAt := func(img *image.RGBA, pt image.Point) float64 {
-		c := img.RGBAAt(pt.X, pt.Y)
-		return 0.2126*float64(c.R) + 0.7152*float64(c.G) + 0.0722*float64(c.B)
-	}
-	tt.MoveTo(ui.Point{X: 4, Y: 4})
-	tt.Advance(240 * time.Millisecond)
-	heroRestLuma := lumaAt(tt.Image(), portalPt)
-	if err := tt.Hover("home-hero-card"); err != nil {
-		t.Fatalf("悬停 home-hero-card 失败：%v", err)
-	}
-	tt.Advance(260 * time.Millisecond)
-	heroHoverLuma := lumaAt(tt.Image(), portalPt)
-	if heroHoverLuma <= heroRestLuma+80 {
-		t.Fatalf("heroCard 悬停仍应触发门洞辉光：rest=%.1f hover=%.1f", heroRestLuma, heroHoverLuma)
-	}
-
-	// Connect p-apps so Apps page shows app-card-app-oa, then verify it has no hover effect.
+	// Connect p-apps so Hero card glows (online) and Apps page shows app-card-app-oa, then verify neither has a hover effect.
 	if err := service.Connect("p-apps", "pw"); err != nil {
 		t.Fatal(err)
 	}
@@ -2044,6 +2071,10 @@ func TestNonClickableCardsHaveNoHoverWhileHeroGlows(t *testing.T) {
 		}
 		return false
 	})
+	tt.Advance(280 * time.Millisecond)
+	tt.SetReduceMotion(true)
+	assertNoCardHoverEffect("home-hero-card")
+	tt.SetReduceMotion(false)
 
 	if err := tt.Click("应用"); err != nil {
 		t.Fatal(err)
