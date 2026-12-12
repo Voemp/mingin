@@ -246,7 +246,15 @@ func View(service *app.Service, socks string, options NetworkOptions) func() {
 		c := ui.Current()
 		c.SetThemes(kit.LightTheme(), kit.DarkTheme())
 
+		// Subscribe before taking initial snapshots so no startup state/log updates
+		// (e.g. from StartAutoLogin) are missed between reading and watching.
+		stateCh, unsubState := service.Subscribe()
+		logCh, unsubLogs := service.Logs().Subscribe()
+		ui.OnCleanup(unsubState)
+		ui.OnCleanup(unsubLogs)
+
 		state := service.State()
+		logEntries := service.Logs().Entries()
 		initialTab := pickDefaultAppsTab(state, "")
 		initialChallengeID := ""
 		for _, p := range state.Profiles {
@@ -276,7 +284,7 @@ func View(service *app.Service, socks string, options NetworkOptions) func() {
 
 			state: ui.NewSignalFunc(state, nil),
 			stats: ui.NewSignal(state.Stats),
-			logs:  ui.NewSignalFunc(service.Logs().Entries(), nil),
+			logs:  ui.NewSignalFunc(logEntries, nil),
 
 			busy:    ui.NewSignal(false),
 			proxyOn: ui.NewSignal(options.Proxy != nil && options.Proxy.Active()),
@@ -350,15 +358,22 @@ func View(service *app.Service, socks string, options NetworkOptions) func() {
 			ui.OnCleanup(options.Controller.unbind)
 		}
 
-		go w.watchBackend(c, ctx)
+		go w.watchBackend(c, ctx, stateCh, unsubState, logCh, unsubLogs)
 
 		w.render()
 	}
 }
 
-func (w *workspace) watchBackend(c *ui.Context, ctx context.Context) {
-	stateCh := w.service.Changes()
-	logCh := w.service.Logs().Changes()
+func (w *workspace) watchBackend(
+	c *ui.Context,
+	ctx context.Context,
+	stateCh <-chan struct{},
+	unsubState func(),
+	logCh <-chan struct{},
+	unsubLogs func(),
+) {
+	defer unsubState()
+	defer unsubLogs()
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	lastStats := w.stats.Peek()
@@ -407,39 +422,46 @@ func (w *workspace) handleStateTransition(prev, next app.State, c *ui.Context) {
 	}
 
 	activeChallengeID := w.challengeProfileID.Peek()
-	activeChallengeAlive := false
+	if activeChallengeID != "" {
+		activeProfile := lookup(next, activeChallengeID)
+		if activeProfile.ID == "" || activeProfile.Status == app.Online || activeProfile.Status == app.Offline {
+			w.challengeProfileID.Set("")
+			w.challengeOpen.Set(false)
+			activeChallengeID = ""
+		}
+	}
 
 	for _, p := range next.Profiles {
 		old, hadOld := prevByID[p.ID]
 
 		if hadOld && old.Status != app.Online && p.Status == app.Online {
 			kit.ToastSuccess(c, "接入点「"+p.Name+"」已连接")
-		} else if hadOld && old.Status == app.Connecting && p.Status == app.Offline && p.Problem != "" {
+		} else if hadOld && p.Status == app.Offline && p.Problem != "" && (old.Status == app.Connecting || p.Problem != old.Problem) {
 			kit.ToastError(c, "接入点「"+p.Name+"」连接失败："+p.Problem)
 		}
 
 		if p.Pending != nil {
 			hadPrompt := hadOld && old.Pending != nil
-			if (!hadPrompt && activeChallengeID == "") || (p.ID == activeChallengeID) {
+			isNewPrompt := !hadPrompt || old.Pending.ID != p.Pending.ID
+			noModalOpen := !w.challengeOpen.Peek() || activeChallengeID == ""
+			if (isNewPrompt && noModalOpen) || p.ID == activeChallengeID {
 				activeChallengeID = p.ID
 				w.challengeProfileID.Set(p.ID)
 				w.challengeOpen.Set(true)
 			}
 		}
-
-		if p.ID == activeChallengeID {
-			activeChallengeAlive = true
-			if p.Status == app.Online || p.Status == app.Offline {
-				w.challengeProfileID.Set("")
-				w.challengeOpen.Set(false)
-				activeChallengeID = ""
-			}
-		}
 	}
 
-	if activeChallengeID != "" && !activeChallengeAlive {
-		w.challengeProfileID.Set("")
-		w.challengeOpen.Set(false)
+	// If no challenge modal is open but a profile has a pending prompt (for
+	// example, queued while another profile's modal was open), surface it now.
+	if !w.challengeOpen.Peek() || activeChallengeID == "" {
+		for _, p := range next.Profiles {
+			if p.Pending != nil {
+				w.challengeProfileID.Set(p.ID)
+				w.challengeOpen.Set(true)
+				break
+			}
+		}
 	}
 
 	// Keep Apps tab selection valid across additions/removals.
@@ -702,11 +724,27 @@ func (w *workspace) startConnect(id string) {
 	if p.ID == "" {
 		return
 	}
-	if p.Method == "auth/psw" && !w.service.HasSavedPassword(id) {
+	if (p.Method == "" || p.Method == "auth/psw") && !w.service.HasSavedPassword(id) {
 		w.loginPasswordTarget.Set(id)
 		return
 	}
 	w.run(func() error { return w.service.Connect(id, "") }, nil)
+}
+
+func (w *workspace) cancelLogin(id string, c *ui.Context) {
+	if id == "" {
+		return
+	}
+	go func() {
+		err := w.service.Disconnect(id, false)
+		if err != nil {
+			c.Post(func() {
+				if w.ctx.Err() == nil {
+					kit.ToastError(c, err.Error())
+				}
+			})
+		}
+	}()
 }
 
 func (w *workspace) toggleSystemProxy() {

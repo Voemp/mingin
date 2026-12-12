@@ -184,10 +184,11 @@ func main() {
 			}
 		})
 
+		initialTip := trayToolTipText(service.State())
 		t, err := mygo.NewTray(mygo.TrayOptions{
 			ID:      "nelan-tray",
 			Icon:    assets.TrayIconPNG,
-			ToolTip: trayToolTipText(service.State()),
+			ToolTip: initialTip,
 		})
 		if err != nil {
 			logger.Printf("创建系统托盘失败：%v", err)
@@ -257,8 +258,13 @@ func main() {
 			})
 
 			go func() {
-				ch := service.Changes()
-				lastTip := trayToolTipText(service.State())
+				ch, unsub := service.Subscribe()
+				defer unsub()
+				lastTip := initialTip
+				if tip := trayToolTipText(service.State()); tip != lastTip {
+					lastTip = tip
+					t.SetToolTip(tip)
+				}
 				for {
 					select {
 					case <-ch:

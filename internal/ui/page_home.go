@@ -686,6 +686,7 @@ func (w *workspace) renderProfileCard(id string) {
 			})
 
 			// Right actions (wrapped in NoShrink(true) so buttons never squish).
+			c := ui.Current()
 			ui.Box().Style(style.NoShrink(true)).Children(func() {
 				ui.DynamicOn(func() string {
 					p := profile()
@@ -700,7 +701,7 @@ func (w *workspace) renderProfileCard(id string) {
 								kit.WithSize(kit.SizeSM),
 								kit.WithIcon(kit.IconPower),
 								kit.WithKey("btn-login-"+id),
-								kit.WithAriaLabel("登录 "+p.Name),
+								kit.WithAriaLabel(func() string { return "登录 " + profile().Name }),
 								kit.WithDisabled(w.busy),
 								kit.WithOnClick(func() { w.startConnect(id) }),
 							)
@@ -709,7 +710,7 @@ func (w *workspace) renderProfileCard(id string) {
 								kit.WithSize(kit.SizeSM),
 								kit.WithIcon(kit.IconEdit),
 								kit.WithKey("btn-edit-"+id),
-								kit.WithAriaLabel("编辑 "+p.Name),
+								kit.WithAriaLabel(func() string { return "编辑 " + profile().Name }),
 								kit.WithDisabled(w.busy),
 								kit.WithOnClick(func() {
 									cur := lookup(w.state.Peek(), id).Profile
@@ -723,7 +724,7 @@ func (w *workspace) renderProfileCard(id string) {
 									kit.WithSize(kit.SizeSM),
 									kit.WithIcon(kit.IconKey),
 									kit.WithKey("btn-verify-"+id),
-									kit.WithAriaLabel("继续验证 "+p.Name),
+									kit.WithAriaLabel(func() string { return "继续验证 " + profile().Name }),
 									kit.WithOnClick(func() {
 										w.challengeProfileID.Set(id)
 										w.challengeOpen.Set(true)
@@ -734,9 +735,9 @@ func (w *workspace) renderProfileCard(id string) {
 								kit.WithVariant(kit.ButtonSecondary),
 								kit.WithSize(kit.SizeSM),
 								kit.WithKey("btn-cancel-login-"+id),
-								kit.WithAriaLabel("取消登录 "+p.Name),
+								kit.WithAriaLabel(func() string { return "取消登录 " + profile().Name }),
 								kit.WithOnClick(func() {
-									w.run(func() error { return w.service.Disconnect(id, false) }, nil)
+									w.cancelLogin(id, c)
 								}),
 							)
 						case app.Online:
@@ -744,7 +745,7 @@ func (w *workspace) renderProfileCard(id string) {
 								kit.WithVariant(kit.ButtonSecondary),
 								kit.WithSize(kit.SizeSM),
 								kit.WithKey("btn-disconnect-"+id),
-								kit.WithAriaLabel("断开 "+p.Name),
+								kit.WithAriaLabel(func() string { return "断开 " + profile().Name }),
 								kit.WithDisabled(w.busy),
 								kit.WithOnClick(func() {
 									w.run(func() error { return w.service.Disconnect(id, false) }, nil)
@@ -755,7 +756,7 @@ func (w *workspace) renderProfileCard(id string) {
 								kit.WithSize(kit.SizeSM),
 								kit.WithIcon(kit.IconLogOut),
 								kit.WithKey("btn-logout-"+id),
-								kit.WithAriaLabel("退出登录 "+p.Name),
+								kit.WithAriaLabel(func() string { return "退出登录 " + profile().Name }),
 								kit.WithStyle(style.BorderColor(kit.Tokens.Border)),
 								kit.WithDisabled(w.busy),
 								kit.WithOnClick(func() {

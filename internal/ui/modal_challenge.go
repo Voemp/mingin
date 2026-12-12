@@ -89,9 +89,7 @@ func (w *workspace) renderChallengeModal() {
 			id := w.challengeProfileID.Peek()
 			w.challengeProfileID.Set("")
 			w.challengeOpen.Set(false)
-			if id != "" {
-				w.run(func() error { return w.service.Disconnect(id, false) }, nil)
-			}
+			w.cancelLogin(id, c)
 		}
 
 		renderFooter := func(submitDisabled func() bool, onSubmit func()) {

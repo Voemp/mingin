@@ -2445,3 +2445,241 @@ func TestSettingsAboutAndCollapsibleThanks(t *testing.T) {
 
 	assertCleanUI(t, tt)
 }
+
+func TestTrayCompetingSubscriberAddProfileLoginAndSMSChallenge(t *testing.T) {
+	secrets := newMemSecrets()
+	loginStarted := make(chan struct{})
+	allowChallenge := make(chan struct{})
+	var gotSMSCode string
+
+	service, err := app.Open(filepath.Join(t.TempDir(), "config.json"), secrets, func(ctx context.Context, _ atrust.Settings, ask func(context.Context, atrust.Challenge) (atrust.Answer, error)) (app.Session, error) {
+		close(loginStarted)
+		select {
+		case <-allowChallenge:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		ans, err := ask(ctx, atrust.Challenge{
+			Kind:     "code",
+			CodeKind: "sms",
+			Message:  "请输入网关发送的短信验证码。",
+		})
+		if err != nil {
+			return nil, err
+		}
+		gotSMSCode = ans.Text
+		return &fakeSession{
+			resources: []routing.Resource{
+				{
+					AppID:     "app-intranet",
+					AppName:   "内网门户",
+					Domain:    "portal.corp.example.com",
+					FirstPort: 443,
+					LastPort:  443,
+					Protocol:  "tcp",
+				},
+			},
+		}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+
+	// Simulate main.go's tray tooltip watcher + another competing Changes() reader.
+	trayCtx, cancelTray := context.WithCancel(context.Background())
+	defer cancelTray()
+	trayUpdates := make(chan int, 16)
+	go func() {
+		ch, unsub := service.Subscribe()
+		defer unsub()
+		for {
+			select {
+			case <-ch:
+				trayUpdates <- len(service.State().Profiles)
+			case <-trayCtx.Done():
+				return
+			}
+		}
+	}()
+	go func() {
+		legacyCh := service.Changes()
+		for {
+			select {
+			case <-legacyCh:
+				_ = service.State()
+			case <-trayCtx.Done():
+				return
+			}
+		}
+	}()
+
+	tt := ui.NewTester(workspace.View(service, network.DefaultSOCKSAddress, workspace.NetworkOptions{}), 1080, 700)
+	defer tt.Close()
+
+	// 1) Add a new profile via the Add Profile modal and verify it appears immediately.
+	if err := tt.Click("添加接入点"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Advance(240 * time.Millisecond)
+	if !tt.HasText("保存接入点") {
+		t.Fatalf("添加接入点弹窗未打开：%v", tt.Texts())
+	}
+
+	if err := tt.Click("名称"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Type("公司内网")
+	if err := tt.Click("网关地址"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Type("vpn.corp.example.com")
+	if err := tt.Click("账号"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Type("alice")
+	if err := tt.Click("密码"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Type("s3cr3t")
+	if err := tt.Click("保存接入点"); err != nil {
+		t.Fatal(err)
+	}
+
+	waitUntil(t, tt, "new profile immediately visible in Home list", func() bool {
+		return tt.HasText("公司内网") && tt.HasText("未连接") && !tt.HasText("保存接入点")
+	})
+
+	// Competing tray subscriber should also have observed the added profile.
+	select {
+	case n := <-trayUpdates:
+		if n != 1 {
+			t.Fatalf("tray watcher profile count = %d, want 1", n)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("tray subscriber did not receive SaveProfile notification")
+	}
+
+	// 2) Click 登录 -> UI must immediately transition to 正在登录.
+	if err := tt.Click("登录 公司内网"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-loginStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("connector did not start login")
+	}
+	waitUntil(t, tt, "UI transitioned to 正在登录", func() bool {
+		return tt.HasText("正在登录")
+	})
+
+	// 3) Trigger SMS 2FA challenge -> modal must immediately pop up with 短信验证码.
+	close(allowChallenge)
+	waitUntil(t, tt, "SMS challenge modal popped up", func() bool {
+		return tt.HasText("短信验证码") && tt.HasText("请输入网关发送的短信验证码。")
+	})
+
+	if err := tt.Click("短信验证码"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Type("849201")
+	if err := tt.Click("提交验证"); err != nil {
+		t.Fatal(err)
+	}
+
+	waitUntil(t, tt, "login completed to 已连接", func() bool {
+		return tt.HasText("已连接") && tt.HasText("1 / 1 在线") && !tt.HasText("请输入网关发送的短信验证码。")
+	})
+	if gotSMSCode != "849201" {
+		t.Fatalf("submitted SMS code = %q, want 849201", gotSMSCode)
+	}
+
+	assertCleanUI(t, tt)
+}
+
+func TestAutoLoginRaceAndQueuedProfileChallengeModal(t *testing.T) {
+	p1Answer := make(chan string, 1)
+	p2Answer := make(chan string, 1)
+
+	service, err := app.Open(filepath.Join(t.TempDir(), "config.json"), nil, func(ctx context.Context, settings atrust.Settings, ask func(context.Context, atrust.Challenge) (atrust.Answer, error)) (app.Session, error) {
+		if settings.Username == "u1" {
+			ans, err := ask(ctx, atrust.Challenge{
+				Kind:     "code",
+				CodeKind: "sms",
+				Message:  "节点1短信验证",
+			})
+			if err != nil {
+				return nil, err
+			}
+			p1Answer <- ans.Text
+			return &fakeSession{}, nil
+		}
+		ans, err := ask(ctx, atrust.Challenge{
+			Kind:     "code",
+			CodeKind: "totp",
+			Message:  "节点2动态口令",
+		})
+		if err != nil {
+			return nil, err
+		}
+		p2Answer <- ans.Text
+		return &fakeSession{}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+
+	if err := service.SaveProfile(store.Profile{
+		ID: "p1", Name: "节点1", Gateway: "vpn1.example.com", Method: "auth/smsCheckCode", Username: "u1", AutoLogin: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.SaveProfile(store.Profile{
+		ID: "p2", Name: "节点2", Gateway: "vpn2.example.com", Method: "auth/smsCheckCode", Username: "u2", AutoLogin: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Start auto-login right alongside creating workspace.View to exercise startup ordering.
+	service.StartAutoLogin()
+
+	tt := ui.NewTester(workspace.View(service, network.DefaultSOCKSAddress, workspace.NetworkOptions{}), 1080, 700)
+	defer tt.Close()
+
+	// Both profiles enter Pending; the first active modal must open.
+	waitUntil(t, tt, "first auto-login challenge modal opened", func() bool {
+		return tt.HasText("短信验证码") && tt.HasText("节点1短信验证")
+	})
+
+	if err := tt.Click("短信验证码"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Type("111222")
+	if err := tt.Click("提交验证"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Once p1 connects, p2's queued pending challenge must immediately surface.
+	waitUntil(t, tt, "second profile queued challenge surfaced", func() bool {
+		return tt.HasText("动态口令 (TOTP)") && tt.HasText("节点2动态口令")
+	})
+
+	if err := tt.Click("动态口令 (TOTP)"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Type("333444")
+	if err := tt.Click("提交验证"); err != nil {
+		t.Fatal(err)
+	}
+
+	waitUntil(t, tt, "both profiles online", func() bool {
+		return tt.HasText("2 / 2 在线") && !tt.HasText("节点2动态口令")
+	})
+
+	if got1, got2 := <-p1Answer, <-p2Answer; got1 != "111222" || got2 != "333444" {
+		t.Fatalf("answers = (%q, %q), want (111222, 333444)", got1, got2)
+	}
+
+	assertCleanUI(t, tt)
+}

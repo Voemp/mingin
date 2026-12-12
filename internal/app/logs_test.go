@@ -5,6 +5,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"nelan/internal/app"
 )
@@ -59,5 +60,49 @@ func TestLogStoreConcurrentAccess(t *testing.T) {
 	wg.Wait()
 	if len(logs.Entries()) != 50 {
 		t.Fatalf("len(entries) = %d, want 50", len(logs.Entries()))
+	}
+}
+
+func TestLogStoreSubscribeFanOutAndUnsubscribe(t *testing.T) {
+	var nilLogs *app.LogStore
+	nilCh, nilUnsub := nilLogs.Subscribe()
+	if nilCh != nil {
+		t.Fatal("expected nil channel from nil LogStore.Subscribe()")
+	}
+	nilUnsub()
+
+	logs := app.NewLogStore(50)
+	ch1, unsub1 := logs.Subscribe()
+	ch2, unsub2 := logs.Subscribe()
+	ch3, unsub3 := logs.Subscribe()
+	defer unsub2()
+	defer unsub3()
+
+	logs.Add(app.LogInfo, "hello")
+
+	for i, ch := range []<-chan struct{}{ch1, ch2, ch3, logs.Changes()} {
+		select {
+		case <-ch:
+		case <-time.After(time.Second):
+			t.Fatalf("subscriber %d did not receive log notification", i)
+		}
+	}
+
+	// Idempotent unsubscribe.
+	unsub1()
+	unsub1()
+
+	logs.Add(app.LogWarn, "world")
+	select {
+	case <-ch1:
+		t.Fatal("unsubscribed log subscriber should not receive notifications")
+	case <-time.After(50 * time.Millisecond):
+	}
+	for i, ch := range []<-chan struct{}{ch2, ch3} {
+		select {
+		case <-ch:
+		case <-time.After(time.Second):
+			t.Fatalf("active subscriber %d did not receive second log notification", i+2)
+		}
 	}
 }

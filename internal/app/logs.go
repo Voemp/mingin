@@ -32,8 +32,9 @@ type LogStore struct {
 	cap     int
 	head    int
 	count   int
-	nextID  uint64
-	changed chan struct{}
+	nextID      uint64
+	changed     chan struct{}
+	subscribers map[chan struct{}]struct{}
 }
 
 // NewLogStore creates a bounded LogStore holding up to capacity entries.
@@ -42,9 +43,10 @@ func NewLogStore(capacity int) *LogStore {
 		capacity = defaultLogCapacity
 	}
 	return &LogStore{
-		entries: make([]LogEntry, capacity),
-		cap:     capacity,
-		changed: make(chan struct{}, 1),
+		entries:     make([]LogEntry, capacity),
+		cap:         capacity,
+		changed:     make(chan struct{}, 1),
+		subscribers: make(map[chan struct{}]struct{}),
 	}
 }
 
@@ -52,6 +54,12 @@ func (l *LogStore) signalLocked() {
 	select {
 	case l.changed <- struct{}{}:
 	default:
+	}
+	for ch := range l.subscribers {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
 	}
 }
 
@@ -135,6 +143,32 @@ func (l *LogStore) Changes() <-chan struct{} {
 		return nil
 	}
 	return l.changed
+}
+
+// Subscribe registers an independent buffered change channel and returns an
+// idempotent unsubscribe function so multiple consumers never steal updates
+// from each other.
+func (l *LogStore) Subscribe() (<-chan struct{}, func()) {
+	if l == nil {
+		return nil, func() {}
+	}
+	ch := make(chan struct{}, 1)
+	l.mu.Lock()
+	if l.subscribers == nil {
+		l.subscribers = make(map[chan struct{}]struct{})
+	}
+	l.subscribers[ch] = struct{}{}
+	l.mu.Unlock()
+
+	var once sync.Once
+	unsubscribe := func() {
+		once.Do(func() {
+			l.mu.Lock()
+			delete(l.subscribers, ch)
+			l.mu.Unlock()
+		})
+	}
+	return ch, unsubscribe
 }
 
 // RedactURL strips userinfo, query parameters, and fragments from a URL before logging.

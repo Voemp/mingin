@@ -345,6 +345,7 @@ func (s *Service) Close() {
 	clear(s.flows)
 	s.activeFlows.Store(0)
 	clear(s.connections)
+	clear(s.subscribers)
 	s.mu.Unlock()
 	for _, session := range sessions {
 		_ = session.Close()

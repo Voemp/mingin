@@ -609,3 +609,111 @@ func TestConnectAllAndDisconnectAll(t *testing.T) {
 		t.Fatal("DisconnectAll(true) should not forget already-offline profile credentials")
 	}
 }
+
+func TestServiceSubscribeFanOutAndUnsubscribe(t *testing.T) {
+	service, err := app.Open(filepath.Join(t.TempDir(), "config.json"), nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+
+	const numSubscribers = 5
+	subs := make([]<-chan struct{}, numSubscribers)
+	unsubs := make([]func(), numSubscribers)
+	for i := range numSubscribers {
+		subs[i], unsubs[i] = service.Subscribe()
+	}
+
+	// Also ensure legacy Changes() receives notifications alongside Subscribe().
+	legacyCh := service.Changes()
+	drain := func(ch <-chan struct{}) {
+		for {
+			select {
+			case <-ch:
+			default:
+				return
+			}
+		}
+	}
+	drain(legacyCh)
+
+	if err := service.SaveProfile(store.Profile{
+		ID:       "fanout-1",
+		Name:     "Fanout",
+		Gateway:  "vpn.example.org",
+		Method:   "auth/psw",
+		Username: "alice",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	for i, ch := range subs {
+		select {
+		case <-ch:
+		case <-time.After(time.Second):
+			t.Fatalf("subscriber %d did not receive SaveProfile notification", i)
+		}
+	}
+	select {
+	case <-legacyCh:
+	case <-time.After(time.Second):
+		t.Fatal("legacy Changes() did not receive SaveProfile notification")
+	}
+
+	// Unsubscribe subscriber 0 twice (must be idempotent and safe).
+	unsubs[0]()
+	unsubs[0]()
+
+	// Concurrent notifications and unsubscriptions.
+	var wg sync.WaitGroup
+	for i := 1; i < numSubscribers; i++ {
+		wg.Add(1)
+		go func(idx int, ch <-chan struct{}, unsub func()) {
+			defer wg.Done()
+			defer unsub()
+			received := 0
+			deadline := time.After(2 * time.Second)
+			for received < 10 {
+				select {
+				case <-ch:
+					received++
+				case <-deadline:
+					t.Errorf("subscriber %d timed out after %d notifications", idx, received)
+					return
+				}
+			}
+		}(i, subs[i], unsubs[i])
+	}
+
+	for i := range 20 {
+		if err := service.SaveProfile(store.Profile{
+			ID:       "fanout-1",
+			Name:     "Fanout",
+			Gateway:  "vpn.example.org",
+			Method:   "auth/psw",
+			Username: "alice",
+			Domain:   string(rune('a' + (i % 26))),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	wg.Wait()
+
+	// Unsubscribed channel 0 must not receive further notifications.
+	drain(subs[0])
+	if err := service.SaveProfile(store.Profile{
+		ID:       "fanout-2",
+		Name:     "Fanout2",
+		Gateway:  "vpn2.example.org",
+		Method:   "auth/psw",
+		Username: "bob",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-subs[0]:
+		t.Fatal("unsubscribed channel should not receive notifications")
+	case <-time.After(50 * time.Millisecond):
+	}
+}

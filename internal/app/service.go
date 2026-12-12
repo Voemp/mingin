@@ -94,6 +94,7 @@ type Service struct {
 	notifier     func(NotifyEvent)
 	logs         *LogStore
 	changed      chan struct{}
+	subscribers  map[chan struct{}]struct{}
 	settingsWake chan struct{}
 	connections  map[string]*connection
 	routes       *routing.Snapshot
@@ -126,6 +127,7 @@ func Open(path string, secrets Secrets, connect Connector) (*Service, error) {
 		detect:       atrust.DetectGateway,
 		logs:         NewLogStore(defaultLogCapacity),
 		changed:      make(chan struct{}, 1),
+		subscribers:  make(map[chan struct{}]struct{}),
 		settingsWake: make(chan struct{}),
 		connections:  make(map[string]*connection),
 		flows:        make(map[*flow]struct{}),
@@ -267,10 +269,41 @@ func (s *Service) healthCheckInterval() time.Duration {
 
 func (s *Service) Changes() <-chan struct{} { return s.changed }
 
+// Subscribe registers an independent buffered change channel and returns an
+// idempotent unsubscribe function so multiple consumers never steal updates
+// from each other.
+func (s *Service) Subscribe() (<-chan struct{}, func()) {
+	ch := make(chan struct{}, 1)
+	s.mu.Lock()
+	if s.subscribers == nil {
+		s.subscribers = make(map[chan struct{}]struct{})
+	}
+	if !s.closed {
+		s.subscribers[ch] = struct{}{}
+	}
+	s.mu.Unlock()
+
+	var once sync.Once
+	unsubscribe := func() {
+		once.Do(func() {
+			s.mu.Lock()
+			delete(s.subscribers, ch)
+			s.mu.Unlock()
+		})
+	}
+	return ch, unsubscribe
+}
+
 func (s *Service) signalLocked() {
 	select {
 	case s.changed <- struct{}{}:
 	default:
+	}
+	for ch := range s.subscribers {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
 	}
 }
 
